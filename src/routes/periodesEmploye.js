@@ -1,0 +1,1 @@
+const router=require('express').Router();const c=require('../controllers/periodeEmployeController');const {authenticate}=require('../middleware/auth');router.use(authenticate);router.get('/',c.list);router.post('/',c.create);router.patch('/toggle',c.toggle);router.patch('/:id/selectionner',c.select);module.exports=router;
