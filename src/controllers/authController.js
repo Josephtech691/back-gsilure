@@ -198,14 +198,19 @@ const getEmploye = async (req, res) => {
 const modifierEmploye = async (req, res) => {
   const { id } = req.params;
   const { nom, prenom, telephone, actif, nouveau_mdp, rattache_a_id } = req.body;
-  if (rattache_a_id !== undefined && rattache_a_id !== null && rattache_a_id !== '') {
-    if (String(rattache_a_id) === String(id)) return res.status(400).json({ message: 'Un employé ne peut pas être rattaché à lui-même.' });
-    const parent = await db.query("SELECT id FROM users WHERE id = $1 AND role = 'employee' AND actif = TRUE AND rattache_a_id IS NULL", [rattache_a_id]);
-    if (!parent.rows.length) return res.status(400).json({ message: 'Employé principal de rattachement invalide.' });
-  }
   const client = await db.getClient();
   try {
     await client.query('BEGIN');
+    const cible = await client.query("SELECT id, rattache_a_id FROM users WHERE id=$1 AND role='employee' FOR UPDATE", [id]);
+    if (!cible.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ message: 'Employé non trouvé.' }); }
+    if (rattache_a_id !== undefined && rattache_a_id !== null && rattache_a_id !== '') {
+      if (String(rattache_a_id) === String(id)) { await client.query('ROLLBACK'); return res.status(400).json({ message: 'Un employé ne peut pas être rattaché à lui-même.' }); }
+      const parent = await client.query("SELECT id FROM users WHERE id=$1 AND role='employee' AND actif=TRUE AND rattache_a_id IS NULL FOR UPDATE", [rattache_a_id]);
+      if (!parent.rows.length) { await client.query('ROLLBACK'); return res.status(400).json({ message: 'Employé principal de rattachement invalide.' }); }
+      // Lorsqu'un compte principal devient rattaché, ses collaborateurs directs
+      // sont déplacés vers le principal choisi pour éviter les rattachements imbriqués.
+      await client.query('UPDATE users SET rattache_a_id=$1, updated_at=NOW() WHERE rattache_a_id=$2', [rattache_a_id, id]);
+    }
     await client.query(
       `UPDATE users SET nom = COALESCE($1, nom), prenom = COALESCE($2, prenom),
        telephone = COALESCE($3, telephone), actif = COALESCE($4, actif),
