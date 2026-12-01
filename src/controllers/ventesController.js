@@ -4,18 +4,8 @@ const { getConfig: getPeriodeConfig } = require('./periodeController');
 const PRIX_KG = 2500;
 
 const today = () => new Date().toISOString().split('T')[0];
-// Normalise une date (objet Date renvoyé par pg pour un champ DATE, ou texte) en 'YYYY-MM-DD'.
-// pg crée les Date à minuit en heure locale : on lit donc les composantes locales (pas toISOString).
-const versDateStr = (date) => {
-  if (date instanceof Date) {
-    const p = (n) => String(n).padStart(2, '0');
-    return `${date.getFullYear()}-${p(date.getMonth() + 1)}-${p(date.getDate())}`;
-  }
-  return String(date).slice(0, 10);
-};
 const dateDans45Jours = (date) => {
-  const d = new Date(`${versDateStr(date)}T00:00:00Z`);
-  if (Number.isNaN(d.getTime())) return false;
+  const d = new Date(`${String(date).slice(0, 10)}T00:00:00Z`);
   const limite = new Date(`${today()}T00:00:00Z`);
   limite.setUTCDate(limite.getUTCDate() - 45);
   return d >= limite && d <= new Date(`${today()}T23:59:59Z`);
@@ -405,7 +395,7 @@ const creerEncaissement = async (req, res) => {
 
 // ─── GRAPHIQUE EMPLOYÉ ───────────────────────────────────────
 const graphiqueEmploye = async (req, res) => {
-  const { mois, annee: anneeQuery } = req.query;
+  const { mois, annee: anneeQuery, date_debut: dateDebutQuery, date_fin: dateFinQuery } = req.query;
   const empId = req.user.role === 'admin' ? req.query.employe_id : (req.user.rattache_a_id || req.user.id);
   const compteRattache = req.user.role === 'employee' && Boolean(req.user.rattache_a_id);
   if (!empId) return res.status(400).json({ message: 'employe_id requis.' });
@@ -414,6 +404,9 @@ const graphiqueEmploye = async (req, res) => {
   const [anneeMois, moisNum] = moisFiltre.split('-');
   // ✅ FIX : utiliser anneeFiltre partout, pas "annee"
   const anneeFiltre = anneeQuery || anneeMois;
+  const dateRangeMode=Boolean(dateDebutQuery&&dateFinQuery&&dateDebutQuery<=dateFinQuery);
+  const dateDebutParam=dateDebutQuery||`${moisFiltre}-01`;
+  const dateFinParam=dateFinQuery||new Date(Number(anneeMois),Number(moisNum),0).toISOString().slice(0,10);
 
   try {
     // Ventes du mois
@@ -425,21 +418,20 @@ const graphiqueEmploye = async (req, res) => {
       FROM ventes_journees vj
       LEFT JOIN clients_vente cv ON cv.journee_id = vj.id
       WHERE (vj.employe_id = $1 OR vj.employe_id IN (SELECT id FROM users WHERE rattache_a_id = $1))
-        AND EXTRACT(YEAR FROM vj.date_vente) = $2
-        AND EXTRACT(MONTH FROM vj.date_vente) = $3
+        AND ( ($2::boolean AND vj.date_vente BETWEEN $4::date AND $5::date) OR (NOT $2::boolean AND EXTRACT(YEAR FROM vj.date_vente) = $3 AND EXTRACT(MONTH FROM vj.date_vente) = $6) )
       GROUP BY vj.date_vente ORDER BY vj.date_vente`,
       // ✅ FIX : anneeFiltre à la place de annee
-      [empId, anneeFiltre, moisNum]
+      [empId, dateRangeMode, anneeFiltre, dateDebutQuery||null, dateFinQuery||null, moisNum]
     );
 
     const mouvements = await db.query(
-      `SELECT * FROM mouvements_caisse WHERE employe_id = $1 AND mois = $2 AND statut = 'approuvee'`,
-      [empId, moisFiltre]
+      `SELECT * FROM mouvements_caisse WHERE employe_id = $1 AND ($2::boolean AND date_mouvement BETWEEN $3::date AND $4::date OR NOT $2::boolean AND mois = $5) AND statut = 'approuvee'`,
+      [empId, dateRangeMode, dateDebutParam, dateFinParam, moisFiltre]
     );
 
     const encaissements = await db.query(
-      `SELECT * FROM encaissements WHERE employe_id = $1 AND mois = $2 AND statut = 'approuvee'`,
-      [empId, moisFiltre]
+      `SELECT * FROM encaissements WHERE employe_id = $1 AND ($2::boolean AND date_encaissement BETWEEN $3::date AND $4::date OR NOT $2::boolean AND mois = $5) AND statut = 'approuvee'`,
+      [empId, dateRangeMode, dateDebutParam, dateFinParam, moisFiltre]
     );
 
     // Caisse cumulée (toute la durée)
@@ -464,8 +456,8 @@ const graphiqueEmploye = async (req, res) => {
 
     const enAttente = await db.query(
       `SELECT type, SUM(montant) AS total FROM mouvements_caisse
-       WHERE employe_id = $1 AND mois = $2 AND statut = 'en_attente' GROUP BY type`,
-      [empId, moisFiltre]
+       WHERE employe_id = $1 AND ($2::boolean AND date_mouvement BETWEEN $3::date AND $4::date OR NOT $2::boolean AND mois = $5) AND statut = 'en_attente' GROUP BY type`,
+      [empId, dateRangeMode, dateDebutParam, dateFinParam, moisFiltre]
     );
 
     const stock = await db.query(`
@@ -517,7 +509,7 @@ const graphiqueEmploye = async (req, res) => {
       },
       total_annee: parseFloat(totalAnneeQ.rows[0].total),
       annee: anneeFiltre,
-      mois: moisFiltre,
+      mois: moisFiltre, date_debut:dateRangeMode?dateDebutQuery:null, date_fin:dateRangeMode?dateFinQuery:null,
     });
   } catch (err) {
     console.error('graphiqueEmploye:', err);
@@ -869,8 +861,7 @@ const demanderModification = async (req, res) => {
       'SELECT * FROM ventes_journees WHERE id = $1 AND employe_id = $2', [journee_id, req.user.id]
     );
     if (!j.rows.length) return res.status(404).json({ message: 'Journée non trouvée.' });
-    const dateVenteStr = versDateStr(j.rows[0].date_vente);
-    if (!dateDans45Jours(dateVenteStr))
+    if (!dateDans45Jours(j.rows[0].date_vente))
       return res.status(403).json({ message: 'Vous ne pouvez pas demander la modification d’une journée datant de plus de 45 jours.' });
 
     const existante = await db.query(
@@ -883,8 +874,8 @@ const demanderModification = async (req, res) => {
     const r = await db.query(
       `INSERT INTO demandes (employe_id, type, ref_id, ref_table, date_cible, motif, meta)
        VALUES ($1, 'modification_journee', $2, 'ventes_journees', $3, $4, $5) RETURNING *`,
-      [req.user.id, journee_id, dateVenteStr, motif,
-       JSON.stringify({ journee_id, date: dateVenteStr })]
+      [req.user.id, journee_id, j.rows[0].date_vente, motif,
+       JSON.stringify({ journee_id, date: j.rows[0].date_vente })]
     );
     res.status(201).json({ message: "Demande envoyée.", demande: r.rows[0] });
   } catch (err) {
