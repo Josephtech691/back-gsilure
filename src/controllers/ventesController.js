@@ -171,10 +171,11 @@ const ajouterClient = async (req, res) => {
 
     const newClient = await client.query(
       `INSERT INTO clients_vente
-         (journee_id, numero_client, kg_achetes, montant_recu, heure_approx, commentaire, type_stock, poids_categorie, poids_categories, client_nom, bacs_repartition)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb) RETURNING *`,
+         (journee_id, numero_client, kg_achetes, montant_recu, heure_approx, commentaire, type_stock, poids_categorie, poids_categories, client_nom, bacs_repartition, caisse_attribution_id)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,
+         (SELECT COALESCE(rattache_a_id, id) FROM users WHERE id = $12)) RETURNING *`,
       [journeeId, numeroClient, kg_achetes, montant_recu, heure,
-       commentaire || null, type_stock || null, poidsSelectionnes[0] || null, poidsSelectionnes, nomClient, JSON.stringify(bacsRepartition)]
+       commentaire || null, type_stock || null, poidsSelectionnes[0] || null, poidsSelectionnes, nomClient, JSON.stringify(bacsRepartition), j.employe_id]
     );
 
     await client.query('COMMIT');
@@ -417,7 +418,7 @@ const graphiqueEmploye = async (req, res) => {
              COUNT(cv.id) AS nb_clients
       FROM ventes_journees vj
       LEFT JOIN clients_vente cv ON cv.journee_id = vj.id
-      WHERE (vj.employe_id = $1 OR vj.employe_id IN (SELECT id FROM users WHERE rattache_a_id = $1))
+      WHERE cv.caisse_attribution_id = $1
         AND ( ($2::boolean AND vj.date_vente BETWEEN $4::date AND $5::date) OR (NOT $2::boolean AND EXTRACT(YEAR FROM vj.date_vente) = $3 AND EXTRACT(MONTH FROM vj.date_vente) = $6) )
       GROUP BY vj.date_vente ORDER BY vj.date_vente`,
       // ✅ FIX : anneeFiltre à la place de annee
@@ -438,7 +439,7 @@ const graphiqueEmploye = async (req, res) => {
     const cumulVentes = await db.query(
       `SELECT COALESCE(SUM(cv.montant_recu), 0) AS total
        FROM ventes_journees vj LEFT JOIN clients_vente cv ON cv.journee_id = vj.id
-       WHERE (vj.employe_id = $1 OR vj.employe_id IN (SELECT id FROM users WHERE rattache_a_id = $1))`, [empId]
+       WHERE cv.caisse_attribution_id = $1`, [empId]
     );
 
     const cumulMouvements = await db.query(
@@ -483,7 +484,7 @@ const graphiqueEmploye = async (req, res) => {
     const totalAnneeQ = await db.query(`
       SELECT COALESCE(SUM(cv.montant_recu), 0) AS total
       FROM ventes_journees vj LEFT JOIN clients_vente cv ON cv.journee_id = vj.id
-      WHERE (vj.employe_id = $1 OR vj.employe_id IN (SELECT id FROM users WHERE rattache_a_id = $1)) AND EXTRACT(YEAR FROM vj.date_vente) = $2`,
+      WHERE cv.caisse_attribution_id = $1 AND EXTRACT(YEAR FROM vj.date_vente) = $2`,
       [empId, anneeFiltre]
     );
 
@@ -538,7 +539,7 @@ const dashboard = async (req, res) => {
 
     const params = [dateFiltre];
     let empFilter = '';
-    if (employe_id) { params.push(employe_id); empFilter = `AND vj.employe_id = $${params.length}`; }
+    if (employe_id) { params.push(employe_id); empFilter = `AND cv.caisse_attribution_id = $${params.length}`; }
 
     const statsJour = await db.query(`
       SELECT u.id AS employe_id, u.nom || ' ' || u.prenom AS employe_nom,
@@ -547,8 +548,7 @@ const dashboard = async (req, res) => {
              COALESCE(SUM(cv.kg_achetes) * 2500, 0) AS valeur_theorique_jour,
              COUNT(cv.id) AS nb_clients
       FROM users u
-      LEFT JOIN ventes_journees vj ON (vj.employe_id = u.id OR vj.employe_id IN (SELECT id FROM users WHERE rattache_a_id = u.id)) AND vj.date_vente = $1
-      LEFT JOIN clients_vente cv ON cv.journee_id = vj.id
+      LEFT JOIN clients_vente cv ON cv.caisse_attribution_id = u.id AND cv.journee_id IN (SELECT id FROM ventes_journees WHERE date_vente = $1)
       WHERE u.role = 'employee' AND u.actif = TRUE AND u.rattache_a_id IS NULL ${empFilter}
       GROUP BY u.id, u.nom, u.prenom ORDER BY u.nom`, params);
 
@@ -573,10 +573,10 @@ const dashboard = async (req, res) => {
              ${periode ? `
              (SELECT COALESCE(SUM(cv2.kg_achetes) * 2500, 0)
               FROM ventes_journees vj2 JOIN clients_vente cv2 ON cv2.journee_id = vj2.id
-              WHERE (vj2.employe_id = u.id OR vj2.employe_id IN (SELECT id FROM users WHERE rattache_a_id = u.id)) AND vj2.date_vente >= $1::date AND vj2.date_vente <= $2::date) AS periode_theorique,
+              WHERE cv2.caisse_attribution_id = u.id AND vj2.date_vente >= $1::date AND vj2.date_vente <= $2::date) AS periode_theorique,
              (SELECT COALESCE(SUM(cv2b.montant_recu), 0)
               FROM ventes_journees vj2b JOIN clients_vente cv2b ON cv2b.journee_id = vj2b.id
-              WHERE (vj2b.employe_id = u.id OR vj2b.employe_id IN (SELECT id FROM users WHERE rattache_a_id = u.id)) AND vj2b.date_vente >= $1::date AND vj2b.date_vente <= $2::date) AS periode_encaisse,
+              WHERE cv2b.caisse_attribution_id = u.id AND vj2b.date_vente >= $1::date AND vj2b.date_vente <= $2::date) AS periode_encaisse,
              (SELECT COALESCE(SUM(mc2.montant), 0) FROM mouvements_caisse mc2
               WHERE mc2.employe_id = u.id AND mc2.statut = 'approuvee' AND mc2.type = 'ajout'
                 AND mc2.date_mouvement >= $1::date AND mc2.date_mouvement <= $2::date) AS periode_ajouts,
@@ -589,7 +589,7 @@ const dashboard = async (req, res) => {
                 AS periode_verse_patron,
              (SELECT GREATEST(0,
                 COALESCE((SELECT SUM(cv3.montant_recu) FROM ventes_journees vj3 JOIN clients_vente cv3 ON cv3.journee_id = vj3.id
-                          WHERE (vj3.employe_id = u.id OR vj3.employe_id IN (SELECT id FROM users WHERE rattache_a_id = u.id)) AND vj3.date_vente < $1::date), 0)
+                          WHERE cv3.caisse_attribution_id = u.id AND vj3.date_vente < $1::date), 0)
                 + COALESCE((SELECT SUM(mc4.montant) FROM mouvements_caisse mc4
                           WHERE mc4.employe_id = u.id AND mc4.statut = 'approuvee' AND mc4.type = 'ajout' AND mc4.date_mouvement < $1::date), 0)
                 - COALESCE((SELECT SUM(mc5.montant) FROM mouvements_caisse mc5
@@ -599,8 +599,7 @@ const dashboard = async (req, res) => {
               )) AS caisse_debut_periode
              ` : `0 AS periode_theorique, 0 AS periode_encaisse, 0 AS periode_ajouts, 0 AS periode_retraits, 0 AS periode_verse_patron, 0 AS caisse_debut_periode`}
       FROM users u
-      LEFT JOIN ventes_journees vj ON (vj.employe_id = u.id OR vj.employe_id IN (SELECT id FROM users WHERE rattache_a_id = u.id))
-      LEFT JOIN clients_vente cv ON cv.journee_id = vj.id
+      LEFT JOIN clients_vente cv ON cv.caisse_attribution_id = u.id
       WHERE u.role = 'employee' AND u.actif = TRUE AND u.rattache_a_id IS NULL
       GROUP BY u.id, u.nom, u.prenom ORDER BY u.nom`, periode ? [periode.date_debut, periode.date_fin || today()] : []);
 
@@ -1044,8 +1043,8 @@ const graphiquesAdmin = async (req, res) => {
              COALESCE(SUM(cv.kg_achetes), 0)::float AS kg,
              COALESCE(SUM(cv.montant_recu), 0)::float AS ca
       FROM ventes_journees vj
-      JOIN users u ON u.id = COALESCE((SELECT rattache_a_id FROM users WHERE id = vj.employe_id), vj.employe_id) AND u.role = 'employee'
-      LEFT JOIN clients_vente cv ON cv.journee_id = vj.id
+      JOIN clients_vente cv ON cv.journee_id = vj.id
+      JOIN users u ON u.id = cv.caisse_attribution_id AND u.role = 'employee'
       WHERE vj.date_vente BETWEEN $1::date AND $2::date
       GROUP BY vj.date_vente ORDER BY vj.date_vente`, [date_debut, date_fin]);
 
