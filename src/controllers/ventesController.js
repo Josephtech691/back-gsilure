@@ -39,10 +39,15 @@ async function estModificationAutorisee(journeeId) {
 }
 
 // ─── JOURNÉES ───────────────────────────────────────────────
+const ORDRE_CHRONO = 'cv.heure_approx ASC NULLS LAST, cv.created_at ASC NULLS LAST, cv.id ASC';
+
 const getOuCreerJournee = async (req, res) => {
   const { date, employe_id } = req.query;
   const dateVente = date || today();
-  const empId = req.user.role === 'admin' ? (employe_id || req.user.id) : req.user.id;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dateVente)))
+    return res.status(400).json({ message: 'Date invalide.' });
+  const estEmploye = req.user.role !== 'admin';
+  const empId = estEmploye ? req.user.id : (employe_id || req.user.id);
   const isToday = dateVente === today();
 
   try {
@@ -51,50 +56,54 @@ const getOuCreerJournee = async (req, res) => {
       [empId, dateVente]
     );
 
-    if (!result.rows.length) {
-      if (!isToday && req.user.role !== 'admin')
-        return res.status(404).json({ message: 'Aucune journée pour cette date.' });
+    // Une journée passée sans vente personnelle reste consultable par un employé
+    // (ventes de ses collègues) ; on ne la crée jamais pour lui.
+    if (!result.rows.length && (isToday || !estEmploye)) {
       result = await db.query(
         'INSERT INTO ventes_journees (employe_id, date_vente) VALUES ($1,$2) RETURNING *',
         [empId, dateVente]
       );
     }
+    const journee = result.rows[0] || null;
 
-    const journee = result.rows[0];
     let clients;
-    if (req.user.role === 'employee') {
-      // Les comptes principal et rattachés voient la même liste de ventes du groupe.
-      // Chaque compte ne peut toujours modifier que les ventes de ses propres journées.
+    if (estEmploye) {
+      // Tous les employés voient toutes les ventes de la journée, quel que soit le vendeur.
+      // La modification reste réservée au propriétaire de la vente (contrôlée aussi côté serveur).
       clients = await db.query(
         `SELECT cv.*, vj.employe_id AS vente_employe_id,
                 u.nom || ' ' || u.prenom AS vente_employe_nom
          FROM clients_vente cv
          JOIN ventes_journees vj ON vj.id = cv.journee_id
          JOIN users u ON u.id = vj.employe_id
-         WHERE vj.date_vente = $1 AND
-               (vj.employe_id = $2 OR u.rattache_a_id = $2)
-         ORDER BY cv.numero_client, u.nom`,
-        [dateVente, req.user.rattache_a_id || empId]
+         WHERE vj.date_vente = $1
+         ORDER BY ${ORDRE_CHRONO}`,
+        [dateVente]
       );
+      if (!journee && !clients.rows.length)
+        return res.status(404).json({ message: 'Aucune journée pour cette date.' });
     } else {
       clients = await db.query(
         `SELECT cv.*, vj.employe_id AS vente_employe_id,
                 u.nom || ' ' || u.prenom AS vente_employe_nom
          FROM clients_vente cv JOIN ventes_journees vj ON vj.id = cv.journee_id
-         JOIN users u ON u.id = vj.employe_id WHERE cv.journee_id = $1 ORDER BY cv.numero_client`,
+         JOIN users u ON u.id = vj.employe_id WHERE cv.journee_id = $1
+         ORDER BY ${ORDRE_CHRONO}`,
         [journee.id]
       );
     }
     const employe = await db.query(
       'SELECT id, nom, prenom, photo_url FROM users WHERE id = $1', [empId]
     );
-    const modifAutorisee = !isToday ? await estModificationAutorisee(journee.id) : true;
+    const modifAutorisee = !journee ? false : (!isToday ? await estModificationAutorisee(journee.id) : true);
 
     res.json({
-      journee: { ...journee, modification_autorisee: modifAutorisee },
-      clients: clients.rows,
+      journee: journee ? { ...journee, modification_autorisee: modifAutorisee } : null,
+      clients: clients.rows.map((c, i) => ({ ...c, numero_client_global: i + 1 })),
       employe: employe.rows[0],
+      visibilite: estEmploye ? 'toutes_ventes' : 'journee',
       totaux: calculerTotaux(clients.rows),
+      totaux_personnels: calculerTotaux(clients.rows.filter(c => c.vente_employe_id === empId)),
     });
   } catch (err) {
     console.error('getOuCreerJournee:', err);
