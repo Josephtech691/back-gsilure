@@ -149,7 +149,7 @@ exports.bacs = async (req, res) => {
 
 exports.list = async (req, res) => {
   try {
-    const r = await db.query('SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg) AS valeur_totale FROM stocks_employe WHERE employe_id = $1 ORDER BY date_depot DESC, created_at DESC', [uid(req)]);
+    const r = await db.query('SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg) AS valeur_totale FROM stocks_employe WHERE employe_id = $1 ORDER BY stocks_employe.date_depot DESC, stocks_employe.created_at DESC', [uid(req)]);
     res.json(r.rows);
   } catch (e) { erreur(res, 'list', e); }
 };
