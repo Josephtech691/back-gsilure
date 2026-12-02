@@ -1,6 +1,7 @@
 const db = require('../config/db');
 const { validate: isUuid } = require('uuid');
 const { getConfig: getPeriodeConfig } = require('./periodeController');
+const { BAC_CTE } = require('./stockController');
 const PRIX_KG = 2500;
 
 const today = () => new Date().toISOString().split('T')[0];
@@ -490,6 +491,9 @@ const graphiqueEmploye = async (req, res) => {
     // Les retraits physiques diminuent aussi le stock restant affiché aux employés.
     const totalRetire = await db.query(`SELECT COALESCE(SUM(quantite_kg), 0) AS total FROM retraits_stock`);
 
+    // Kg vendus et kg restants par bac (même calcul que la page Stocks & Bacs de l'admin)
+    const bacsStock = await db.query(`${BAC_CTE} SELECT bac_numero, kg_entre, (kg_vendu_bac + kg_vendu_ancien) AS kg_vendu, kg_disponible_bac AS kg_restant FROM bac_final ORDER BY bac_numero`);
+
     const totaux = ventes.rows.reduce((acc, r) => ({
       kg_total: acc.kg_total + parseFloat(r.kg_vendus),
       montant_total: acc.montant_total + parseFloat(r.montant_encaisse),
@@ -519,6 +523,7 @@ const graphiqueEmploye = async (req, res) => {
         total_kg_vendu: parseFloat(totalVendu.rows[0].total),
         total_kg_perdu: parseFloat(totalPerdu.rows[0].total),
         total_kg_retire: parseFloat(totalRetire.rows[0].total),
+        bacs: bacsStock.rows.map(b => ({ bac_numero: Number(b.bac_numero), kg_entre: parseFloat(b.kg_entre), kg_vendu: parseFloat(b.kg_vendu), kg_restant: parseFloat(b.kg_restant) })),
         total_kg_restant: Math.max(0, stock.rows.reduce((s,r) => s+parseFloat(r.total_kg||0), 0) - parseFloat(totalVendu.rows[0].total) - parseFloat(totalPerdu.rows[0].total) - parseFloat(totalRetire.rows[0].total)),
       },
       caisse_cumulee: compteRattache ? { ventes: 0, ajouts: 0, retraits: 0, encaissements: 0 } : {

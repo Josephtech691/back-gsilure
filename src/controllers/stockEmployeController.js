@@ -1,23 +1,264 @@
 const db = require('../config/db');
+
 const uid = (req) => req.user.id;
-const getTotals = async (id) => {
- const [dep,mv] = await Promise.all([
-  db.query('SELECT COALESCE(SUM(quantite_kg),0) kg, COALESCE(SUM(quantite_kg*prix_par_kg),0) valeur FROM stocks_employe WHERE employe_id=$1',[id]),
-  db.query("SELECT type,COALESCE(SUM(quantite_kg),0) kg FROM mouvements_stock_employe WHERE employe_id=$1 GROUP BY type",[id])]);
- const losses=Number(mv.rows.find(x=>x.type==='perte')?.kg||0), withdrawals=Number(mv.rows.find(x=>x.type==='retrait')?.kg||0), sales=Number(mv.rows.find(x=>x.type==='vente')?.kg||0);
- return {total_kg_achete:Number(dep.rows[0].kg),valeur_totale_achat:Number(dep.rows[0].valeur),total_kg_perdu:losses,total_kg_retire:withdrawals,total_kg_vendu:sales,reste_kg:Number(dep.rows[0].kg)-losses-withdrawals-sales};
+const N = (v) => Number(v || 0);
+const EPS = 1e-9;
+const aujourdhui = () => new Date().toISOString().slice(0, 10);
+
+/**
+ * Calcul du stock privé d'un employé.
+ *
+ *  - Chaque dépôt est un « lot » qui existe à partir de SA date de dépôt.
+ *  - Les pertes et retraits consomment d'abord le bac visé (lots les plus anciens d'abord).
+ *  - Les ventes de l'employé (et de ses comptes rattachés) consomment les lots, mais uniquement
+ *    ceux déjà déposés à la date de la vente : une vente antérieure au premier dépôt est ignorée,
+ *    et une vente du jour même du dépôt est déduite immédiatement
+ *    (ex. 5 kg déposés le 1er décembre, 2 kg vendus le 1er → il reste 3 kg).
+ *  - Si la vente indique des bacs, ces bacs sont consommés en priorité.
+ * Fonction pure : testable sans base de données.
+ */
+function calculer(depots, mouvements, ventes) {
+  const lots = depots.map((d) => ({
+    id: d.id, date_depot: String(d.date_depot).slice(0, 10), type_stock: d.type_stock, poids_categorie: d.poids_categorie || null,
+    bac: d.bac_numero == null ? null : Number(d.bac_numero), qte: N(d.quantite_kg), prix: N(d.prix_par_kg),
+    reste: N(d.quantite_kg), perdu: 0, retire: 0, vendu: 0, created_at: d.created_at,
+  }));
+
+  const consommer = (liste, max, champ) => {
+    let aPrendre = max; let total = 0;
+    for (const l of liste) {
+      if (aPrendre <= EPS) break;
+      const pris = Math.min(l.reste, aPrendre);
+      if (pris > EPS) { l.reste -= pris; l[champ] += pris; aPrendre -= pris; total += pris; }
+    }
+    return total;
+  };
+
+  // 1) pertes et retraits
+  for (const m of mouvements) {
+    const champ = m.type === 'perte' ? 'perdu' : 'retire';
+    const kg = N(m.quantite_kg);
+    const bac = m.bac_numero == null ? null : Number(m.bac_numero);
+    const pris = bac == null ? 0 : consommer(lots.filter((l) => l.bac === bac), kg, champ);
+    consommer(lots, kg - pris, champ);
+  }
+
+  // 2) ventes, dans l'ordre chronologique
+  let venteEligible = 0; let venduTotal = 0; const ventesAlloc = [];
+  for (const v of ventes) {
+    const date = String(v.date_vente).slice(0, 10);
+    const kg = N(v.kg_achetes);
+    const eligibles = lots.filter((l) => l.date_depot <= date);
+    if (!eligibles.length || kg <= 0) continue;
+    venteEligible += kg;
+    let pris = 0;
+    const parts = (Array.isArray(v.bacs_repartition) ? v.bacs_repartition : []).filter((p) => p && p.bac_numero != null);
+    const somme = parts.reduce((a, p) => a + N(p.quantite_kg), 0);
+    if (somme > 0) {
+      for (const p of parts) {
+        pris += consommer(eligibles.filter((l) => l.bac === Number(p.bac_numero)), N(p.quantite_kg) * kg / somme, 'vendu');
+      }
+    }
+    pris += consommer(eligibles, kg - pris, 'vendu');
+    venduTotal += pris;
+    if (pris > EPS) ventesAlloc.push({ date, kg: pris });
+  }
+
+  const somme = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
+  const totaux = {
+    total_kg_achete: somme(lots, (l) => l.qte),
+    valeur_totale_achat: somme(lots, (l) => l.qte * l.prix),
+    total_kg_perdu: somme(lots, (l) => l.perdu),
+    total_kg_retire: somme(lots, (l) => l.retire),
+    total_kg_vendu: somme(lots, (l) => l.vendu),
+    reste_kg: somme(lots, (l) => l.reste),
+    ventes_non_deduites_kg: Math.max(0, venteEligible - venduTotal),
+  };
+
+  const bacs_resume = [];
+  for (let n = 1; n <= 7; n++) {
+    const L = lots.filter((l) => l.bac === n);
+    bacs_resume.push({
+      bac_numero: n, kg_entre: somme(L, (l) => l.qte), kg_perdu_bac: somme(L, (l) => l.perdu), kg_retire_bac: somme(L, (l) => l.retire),
+      kg_vendu_bac: somme(L, (l) => l.vendu), kg_disponible_bac: somme(L, (l) => l.reste), valeur_restante: somme(L, (l) => l.reste * l.prix),
+    });
+  }
+  const sansBac = lots.filter((l) => l.bac == null);
+  const sans_bac = { kg_entre: somme(sansBac, (l) => l.qte), kg_vendu: somme(sansBac, (l) => l.vendu), kg_disponible: somme(sansBac, (l) => l.reste) };
+
+  // Lignes « bac / type / catégorie » (même forme que la vue admin)
+  const groupes = new Map();
+  for (const l of lots.filter((x) => x.bac != null)) {
+    const k = `${l.bac}|${l.type_stock}|${l.poids_categorie || ''}`;
+    if (!groupes.has(k)) groupes.set(k, []);
+    groupes.get(k).push(l);
+  }
+  const rows = [...groupes.values()].map((G) => {
+    const dernier = [...G].sort((a, b) => (a.date_depot < b.date_depot ? 1 : a.date_depot > b.date_depot ? -1 : 0)).at(0);
+    const res = bacs_resume[G[0].bac - 1];
+    return {
+      bac_numero: G[0].bac, type_stock: G[0].type_stock, poids_categorie: G[0].poids_categorie,
+      kg_total: somme(G, (l) => l.qte), kg_vendu_ligne: somme(G, (l) => l.vendu), kg_disponible_ligne: somme(G, (l) => l.reste),
+      kg_disponible_bac: res.kg_disponible_bac, kg_perdu_bac: res.kg_perdu_bac, kg_retire_bac: res.kg_retire_bac, kg_vendu_bac: res.kg_vendu_bac,
+      valeur_restante_bac: res.valeur_restante, dernier_prix: dernier.prix, dernier_depot: dernier.date_depot, dernier_depot_kg: dernier.qte, nb_depots: G.length,
+    };
+  }).sort((a, b) => a.bac_numero - b.bac_numero || (a.dernier_depot < b.dernier_depot ? 1 : -1));
+
+  const types = new Map();
+  for (const l of lots) {
+    const k = `${l.type_stock}|${l.poids_categorie || ''}`;
+    const t = types.get(k) || { type_stock: l.type_stock, poids_categorie: l.poids_categorie, total_achete: 0, kg: 0, dernier_prix: 0 };
+    t.total_achete += l.qte; t.kg = t.total_achete; t.dernier_prix = l.prix; types.set(k, t);
+  }
+
+  return { totaux, lots, rows, bacs_resume, sans_bac, par_type: [...types.values()], ventesAlloc };
+}
+
+async function charger(emp) {
+  const [dep, mov, ventes] = await Promise.all([
+    db.query(`SELECT id, date_depot::text AS date_depot, quantite_kg, prix_par_kg, type_stock, poids_categorie, bac_numero, note, created_at
+              FROM stocks_employe WHERE employe_id = $1 ORDER BY date_depot ASC, created_at ASC, id ASC`, [emp]),
+    db.query(`SELECT id, type, quantite_kg, bac_numero, date_mouvement::text AS date_mouvement
+              FROM mouvements_stock_employe WHERE employe_id = $1 AND type IN ('perte','retrait')
+              ORDER BY date_mouvement ASC, created_at ASC, id ASC`, [emp]),
+    db.query(`SELECT cv.kg_achetes, vj.date_vente::text AS date_vente, cv.bacs_repartition
+              FROM clients_vente cv JOIN ventes_journees vj ON vj.id = cv.journee_id
+              WHERE (cv.caisse_attribution_id = $1 OR (cv.caisse_attribution_id IS NULL AND vj.employe_id = $1))
+              ORDER BY vj.date_vente ASC, cv.heure_approx ASC NULLS LAST, cv.created_at ASC`, [emp]),
+  ]);
+  const calc = calculer(dep.rows, mov.rows, ventes.rows);
+  calc.mouvements = mov.rows;
+  return calc;
+}
+
+const erreur = (res, nom, e, msg = 'Erreur serveur') => { console.error(`stockEmploye.${nom}:`, e); return res.status(500).json({ message: msg }); };
+
+exports.calculer = calculer;
+
+exports.resume = async (req, res) => {
+  try { const c = await charger(uid(req)); res.json({ totaux: c.totaux, par_type: c.par_type }); }
+  catch (e) { erreur(res, 'resume', e); }
 };
-exports.resume = async (req,res)=>{try{const t=await getTotals(uid(req));const p=await db.query('SELECT type_stock,poids_categorie,SUM(quantite_kg) kg,MAX(prix_par_kg) prix FROM stocks_employe WHERE employe_id=$1 GROUP BY type_stock,poids_categorie ORDER BY type_stock,poids_categorie',[uid(req)]);res.json({totaux:t,par_type:p.rows});}catch(e){res.status(500).json({message:'Erreur serveur'});}};
-exports.bacs = async(req,res)=>{try{const id=uid(req);const stocks=await db.query('SELECT bac_numero,type_stock,poids_categorie,SUM(quantite_kg) kg_total FROM stocks_employe WHERE employe_id=$1 AND bac_numero IS NOT NULL GROUP BY bac_numero,type_stock,poids_categorie ORDER BY bac_numero',[id]);const m=await db.query('SELECT bac_numero,type, SUM(quantite_kg) kg FROM mouvements_stock_employe WHERE employe_id=$1 AND bac_numero IS NOT NULL GROUP BY bac_numero,type',[id]);const bacs=[];for(let n=1;n<=7;n++){const entries=stocks.rows.filter(s=>Number(s.bac_numero)===n);const loss=Number(m.rows.filter(x=>Number(x.bac_numero)===n&&x.type==='perte').reduce((a,x)=>a+Number(x.kg),0));const ret=Number(m.rows.filter(x=>Number(x.bac_numero)===n&&x.type==='retrait').reduce((a,x)=>a+Number(x.kg),0));const sold=Number(m.rows.filter(x=>Number(x.bac_numero)===n&&x.type==='vente').reduce((a,x)=>a+Number(x.kg),0));const total=entries.reduce((a,x)=>a+Number(x.kg_total),0);bacs.push({bac_numero:n,contenu:entries,kg_total:total,kg_perdu:loss,kg_retire:ret,kg_vendu:sold,kg_disponible_bac:Math.max(0,total-loss-ret-sold)});}res.json({bacs,totaux:await getTotals(id)});}catch(e){res.status(500).json({message:'Erreur serveur'});}};
-exports.list = async(req,res)=>{try{const r=await db.query('SELECT * FROM stocks_employe WHERE employe_id=$1 ORDER BY date_depot DESC,created_at DESC',[uid(req)]);res.json(r.rows);}catch(e){res.status(500).json({message:'Erreur serveur'});}};
-exports.add = async(req,res)=>{const {date_depot,quantite_kg,type_stock,poids_categorie,bac_numero,note}=req.body;if(!type_stock||!Number(quantite_kg)||Number(quantite_kg)<=0)return res.status(400).json({message:'Type et quantité positive requis'});try{const id=uid(req);const p=await db.query(`SELECT prix_par_kg FROM prix_stock_employe WHERE employe_id=$1 AND type_stock=$2 AND COALESCE(poids_categorie,'')=$3`,[id,type_stock,poids_categorie||'']);const prix=Number(p.rows[0]?.prix_par_kg||2500);const r=await db.query('INSERT INTO stocks_employe(employe_id,date_depot,quantite_kg,prix_par_kg,type_stock,poids_categorie,bac_numero,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[id,date_depot||new Date().toISOString().slice(0,10),quantite_kg,prix,type_stock,poids_categorie||null,bac_numero||null,note||null]);res.status(201).json({message:'Dépôt ajouté à votre stock privé',depot:r.rows[0]});}catch(e){res.status(500).json({message:'Erreur serveur'});}};
-exports.movement = async(req,res)=>{const {type,quantite_kg,bac_numero,type_stock,poids_categorie,date_mouvement,commentaire}=req.body;if(!['retrait','perte'].includes(type)||!Number(quantite_kg)||Number(quantite_kg)<=0)return res.status(400).json({message:'Mouvement ou quantité invalide'});try{const t=await getTotals(uid(req));if(Number(quantite_kg)>t.reste_kg)return res.status(400).json({message:'Quantité supérieure au stock disponible'});if(bac_numero){const available=await db.query(`SELECT COALESCE((SELECT SUM(quantite_kg) FROM stocks_employe WHERE employe_id=$1 AND bac_numero=$2),0)-COALESCE((SELECT SUM(quantite_kg) FROM mouvements_stock_employe WHERE employe_id=$1 AND bac_numero=$2),0) disponible`,[uid(req),bac_numero]);if(Number(quantite_kg)>Number(available.rows[0].disponible||0))return res.status(400).json({message:'Quantité supérieure au stock disponible dans ce bac'});}const r=await db.query('INSERT INTO mouvements_stock_employe(employe_id,type,quantite_kg,bac_numero,type_stock,poids_categorie,date_mouvement,commentaire) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',[uid(req),type,quantite_kg,bac_numero||null,type_stock||null,poids_categorie||null,date_mouvement||new Date().toISOString().slice(0,10),commentaire||null]);res.status(201).json({message:'Mouvement enregistré dans votre stock privé',mouvement:r.rows[0]});}catch(e){res.status(500).json({message:'Erreur serveur'});}};
-exports.history = async(req,res)=>{try{const [s,m]=await Promise.all([db.query('SELECT *,\'depot\' type_mouvement FROM stocks_employe WHERE employe_id=$1',[uid(req)]),db.query('SELECT *,type type_mouvement FROM mouvements_stock_employe WHERE employe_id=$1',[uid(req)])]);res.json([...s.rows,...m.rows].sort((a,b)=>new Date(b.date_depot||b.date_mouvement)-new Date(a.date_depot||a.date_mouvement)));}catch(e){res.status(500).json({message:'Erreur serveur'});}};
 
-// Graphique privé du stock : filtre par période personnelle si elle est activée.
-exports.graphique = async(req,res)=>{try{const emp=uid(req);let start=null,end=null,baseStock=0;const cfg=await db.query('SELECT periode_active,periode_id FROM dashboard_periode_config_employe WHERE employe_id=$1',[emp]);const active=Boolean(cfg.rows[0]?.periode_active);if(active){const selected=req.query.periode_id||cfg.rows[0]?.periode_id;if(!selected)return res.json({points:[]});const p=await db.query('SELECT date_debut,date_fin,stock_depart_kg FROM periodes_dashboard_employe WHERE id=$1 AND employe_id=$2',[selected,emp]);if(!p.rows.length)return res.status(404).json({message:'Période introuvable'});start=p.rows[0].date_debut;end=p.rows[0].date_fin||new Date().toISOString().slice(0,10);baseStock=Number(p.rows[0].stock_depart_kg||0);}else if(req.query.periode_id){const p=await db.query('SELECT date_debut,date_fin,stock_depart_kg FROM periodes_dashboard_employe WHERE id=$1 AND employe_id=$2',[req.query.periode_id,emp]);if(!p.rows.length)return res.status(404).json({message:'Période introuvable'});start=p.rows[0].date_debut;end=p.rows[0].date_fin||new Date().toISOString().slice(0,10);baseStock=Number(p.rows[0].stock_depart_kg||0);}const args=[emp];let filter='';if(start){args.push(start);filter+=` AND date_evt >= $${args.length}::date`;}if(end){args.push(end);filter+=` AND date_evt <= $${args.length}::date`;}const r=await db.query(`SELECT date_evt, SUM(delta) delta FROM (SELECT date_depot date_evt,quantite_kg delta FROM stocks_employe WHERE employe_id=$1 UNION ALL SELECT date_mouvement date_evt,CASE WHEN type IN ('perte','retrait','vente') THEN -quantite_kg ELSE 0 END delta FROM mouvements_stock_employe WHERE employe_id=$1) e WHERE 1=1 ${filter} GROUP BY date_evt ORDER BY date_evt`,args);let cumul=baseStock;const points=[];if(start&&baseStock>0)points.push({date:start,reste_kg:baseStock});for(const x of r.rows){cumul+=Number(x.delta);const day=String(x.date_evt).slice(0,10);if(points.length&&points[points.length-1].date===day)points[points.length-1].reste_kg=cumul;else points.push({date:day,reste_kg:cumul});}res.json({points,periode_active:active,date_debut:start,date_fin:end});}catch(e){console.error('graphiqueStockEmploye',e);res.status(500).json({message:'Graphique privé indisponible'});}};
-exports.prix=async(req,res)=>{try{const r=await db.query('SELECT * FROM prix_stock_employe WHERE employe_id=$1 ORDER BY type_stock,poids_categorie',[uid(req)]);res.json(r.rows);}catch(e){res.status(500).json({message:'Prix indisponibles'});}};
-exports.updatePrix=async(req,res)=>{const {type_stock,poids_categorie,nouveau_prix}=req.body;if(!type_stock||!Number(nouveau_prix)||Number(nouveau_prix)<=0)return res.status(400).json({message:'Type et prix valide requis'});try{const r=await db.query('INSERT INTO prix_stock_employe(employe_id,type_stock,poids_categorie,prix_par_kg) VALUES($1,$2,$3,$4) ON CONFLICT(employe_id,type_stock,poids_categorie) DO UPDATE SET prix_par_kg=$4,updated_at=NOW() RETURNING *',[uid(req),type_stock,poids_categorie||'',nouveau_prix]);res.json({message:'Prix privé mis à jour',prix:r.rows[0]});}catch(e){res.status(500).json({message:'Modification prix impossible'});}};
-exports.deleteDepot=async(req,res)=>{try{const r=await db.query('DELETE FROM stocks_employe WHERE id=$1 AND employe_id=$2 RETURNING id',[req.params.id,uid(req)]);if(!r.rowCount)return res.status(404).json({message:'Dépôt introuvable'});res.json({message:'Dépôt supprimé de votre stock privé'});}catch(e){res.status(500).json({message:'Suppression impossible'});}};
+exports.bacs = async (req, res) => {
+  try {
+    const c = await charger(uid(req));
+    res.json({ bacs: c.rows, bacs_resume: c.bacs_resume, sans_bac: c.sans_bac, par_type: c.par_type, totaux: c.totaux });
+  } catch (e) { erreur(res, 'bacs', e); }
+};
 
-exports.deleteMovement=async(req,res)=>{try{const r=await db.query('DELETE FROM mouvements_stock_employe WHERE id=$1 AND employe_id=$2 RETURNING id',[req.params.id,uid(req)]);if(!r.rowCount)return res.status(404).json({message:'Mouvement introuvable'});res.json({message:'Mouvement supprimé et stock recalculé'});}catch(e){res.status(500).json({message:'Suppression impossible'});}};
+exports.list = async (req, res) => {
+  try {
+    const r = await db.query('SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg) AS valeur_totale FROM stocks_employe WHERE employe_id = $1 ORDER BY date_depot DESC, created_at DESC', [uid(req)]);
+    res.json(r.rows);
+  } catch (e) { erreur(res, 'list', e); }
+};
+
+exports.add = async (req, res) => {
+  const { date_depot, quantite_kg, type_stock, poids_categorie, bac_numero, note } = req.body;
+  if (!type_stock || !Number(quantite_kg) || Number(quantite_kg) <= 0) return res.status(400).json({ message: 'Type et quantité positive requis' });
+  if (date_depot && !/^\d{4}-\d{2}-\d{2}$/.test(String(date_depot))) return res.status(400).json({ message: 'Date invalide' });
+  try {
+    const id = uid(req);
+    const p = await db.query(`SELECT prix_par_kg FROM prix_stock_employe WHERE employe_id=$1 AND type_stock=$2 AND COALESCE(poids_categorie,'')=$3`, [id, type_stock, poids_categorie || '']);
+    const prix = Number(p.rows[0]?.prix_par_kg || 2500);
+    const r = await db.query(
+      'INSERT INTO stocks_employe(employe_id,date_depot,quantite_kg,prix_par_kg,type_stock,poids_categorie,bac_numero,note) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',
+      [id, date_depot || aujourdhui(), quantite_kg, prix, type_stock, poids_categorie || null, bac_numero || null, note || null]);
+    res.status(201).json({ message: 'Dépôt ajouté à votre stock privé', depot: r.rows[0] });
+  } catch (e) { erreur(res, 'add', e); }
+};
+
+exports.movement = async (req, res) => {
+  const { type, quantite_kg, bac_numero, type_stock, poids_categorie, date_mouvement, commentaire } = req.body;
+  if (!['retrait', 'perte'].includes(type) || !Number(quantite_kg) || Number(quantite_kg) <= 0) return res.status(400).json({ message: 'Mouvement ou quantité invalide' });
+  if (date_mouvement && !/^\d{4}-\d{2}-\d{2}$/.test(String(date_mouvement))) return res.status(400).json({ message: 'Date invalide' });
+  try {
+    const c = await charger(uid(req));
+    const kg = Number(quantite_kg);
+    if (kg > c.totaux.reste_kg + 0.0005) return res.status(400).json({ message: 'Quantité supérieure au stock disponible' });
+    if (bac_numero) {
+      const bac = c.bacs_resume[Number(bac_numero) - 1];
+      if (!bac || kg > bac.kg_disponible_bac + 0.0005) return res.status(400).json({ message: 'Quantité supérieure au stock disponible dans ce bac' });
+    }
+    const r = await db.query(
+      'INSERT INTO mouvements_stock_employe(employe_id,type,quantite_kg,bac_numero,type_stock,poids_categorie,date_mouvement,commentaire) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',
+      [uid(req), type, quantite_kg, bac_numero || null, type_stock || null, poids_categorie || null, date_mouvement || aujourdhui(), commentaire || null]);
+    res.status(201).json({ message: 'Mouvement enregistré dans votre stock privé', mouvement: r.rows[0] });
+  } catch (e) { erreur(res, 'movement', e); }
+};
+
+exports.history = async (req, res) => {
+  try {
+    const [s, m] = await Promise.all([
+      db.query("SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg) AS valeur_totale, 'depot' AS type_mouvement FROM stocks_employe WHERE employe_id=$1", [uid(req)]),
+      db.query("SELECT *, date_mouvement::text AS date_mouvement, type AS type_mouvement FROM mouvements_stock_employe WHERE employe_id=$1 AND type IN ('perte','retrait')", [uid(req)]),
+    ]);
+    res.json([...s.rows, ...m.rows].sort((a, b) => String(b.date_depot || b.date_mouvement).localeCompare(String(a.date_depot || a.date_mouvement))));
+  } catch (e) { erreur(res, 'history', e); }
+};
+
+// Graphique privé : cumul du stock (dépôts − pertes − retraits − ventes déduites), filtré par période personnelle si activée.
+exports.graphique = async (req, res) => {
+  try {
+    const emp = uid(req);
+    let start = null; let end = null; let baseStock = 0;
+    const cfg = await db.query('SELECT periode_active, periode_id FROM dashboard_periode_config_employe WHERE employe_id=$1', [emp]);
+    const active = Boolean(cfg.rows[0]?.periode_active);
+    const choisie = active ? (req.query.periode_id || cfg.rows[0]?.periode_id) : req.query.periode_id;
+    if (active && !choisie) return res.json({ points: [] });
+    if (choisie) {
+      const p = await db.query('SELECT date_debut::text AS date_debut, date_fin::text AS date_fin, stock_depart_kg FROM periodes_dashboard_employe WHERE id=$1 AND employe_id=$2', [choisie, emp]);
+      if (!p.rows.length) return res.status(404).json({ message: 'Période introuvable' });
+      start = p.rows[0].date_debut; end = p.rows[0].date_fin || aujourdhui(); baseStock = Number(p.rows[0].stock_depart_kg || 0);
+    }
+    const c = await charger(emp);
+    const evenements = [
+      ...c.lots.map((l) => ({ date: l.date_depot, delta: l.qte })),
+      ...c.mouvements.map((m) => ({ date: String(m.date_mouvement).slice(0, 10), delta: -N(m.quantite_kg) })),
+      ...c.ventesAlloc.map((v) => ({ date: v.date, delta: -v.kg })),
+    ].filter((e) => (!start || e.date >= String(start).slice(0, 10)) && (!end || e.date <= String(end).slice(0, 10)));
+    const parJour = new Map();
+    evenements.forEach((e) => parJour.set(e.date, (parJour.get(e.date) || 0) + e.delta));
+    let cumul = baseStock; const points = [];
+    if (start && baseStock > 0) points.push({ date: String(start).slice(0, 10), reste_kg: baseStock });
+    for (const jour of [...parJour.keys()].sort()) {
+      cumul += parJour.get(jour);
+      if (points.length && points[points.length - 1].date === jour) points[points.length - 1].reste_kg = cumul;
+      else points.push({ date: jour, reste_kg: cumul });
+    }
+    res.json({ points, periode_active: active, date_debut: start, date_fin: end });
+  } catch (e) { erreur(res, 'graphique', e, 'Graphique privé indisponible'); }
+};
+
+exports.prix = async (req, res) => {
+  try { const r = await db.query('SELECT * FROM prix_stock_employe WHERE employe_id=$1 ORDER BY type_stock,poids_categorie', [uid(req)]); res.json(r.rows); }
+  catch (e) { erreur(res, 'prix', e, 'Prix indisponibles'); }
+};
+
+exports.updatePrix = async (req, res) => {
+  const { type_stock, poids_categorie, nouveau_prix } = req.body;
+  if (!type_stock || !Number(nouveau_prix) || Number(nouveau_prix) <= 0) return res.status(400).json({ message: 'Type et prix valide requis' });
+  try {
+    const r = await db.query(
+      'INSERT INTO prix_stock_employe(employe_id,type_stock,poids_categorie,prix_par_kg) VALUES($1,$2,$3,$4) ON CONFLICT(employe_id,type_stock,poids_categorie) DO UPDATE SET prix_par_kg=$4,updated_at=NOW() RETURNING *',
+      [uid(req), type_stock, poids_categorie || '', nouveau_prix]);
+    res.json({ message: 'Prix privé mis à jour', prix: r.rows[0] });
+  } catch (e) { erreur(res, 'updatePrix', e, 'Modification prix impossible'); }
+};
+
+exports.deleteDepot = async (req, res) => {
+  try {
+    const r = await db.query('DELETE FROM stocks_employe WHERE id=$1 AND employe_id=$2 RETURNING id', [req.params.id, uid(req)]);
+    if (!r.rowCount) return res.status(404).json({ message: 'Dépôt introuvable' });
+    res.json({ message: 'Dépôt supprimé de votre stock privé' });
+  } catch (e) { erreur(res, 'deleteDepot', e, 'Suppression impossible'); }
+};
+
+exports.deleteMovement = async (req, res) => {
+  try {
+    const r = await db.query('DELETE FROM mouvements_stock_employe WHERE id=$1 AND employe_id=$2 RETURNING id', [req.params.id, uid(req)]);
+    if (!r.rowCount) return res.status(404).json({ message: 'Mouvement introuvable' });
+    res.json({ message: 'Mouvement supprimé et stock recalculé' });
+  } catch (e) { erreur(res, 'deleteMovement', e, 'Suppression impossible'); }
+};
