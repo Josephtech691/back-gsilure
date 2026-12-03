@@ -132,11 +132,7 @@ const retirerCaisseAdmin = async (req, res) => {
 
     const balances = await client.query(`
       SELECT u.id,
-        (COALESCE((SELECT SUM(cv.montant_recu)
-          FROM users child
-          JOIN ventes_journees vj ON vj.employe_id=child.id
-          JOIN clients_vente cv ON cv.journee_id=vj.id
-          WHERE child.id=u.id OR child.rattache_a_id=u.id),0)
+        (COALESCE((SELECT SUM(cv.montant_recu) FROM clients_vente cv JOIN ventes_journees vj ON vj.id=cv.journee_id JOIN users s ON s.id=vj.employe_id WHERE COALESCE(cv.caisse_attribution_id, COALESCE(s.rattache_a_id, s.id))=u.id),0)
          + COALESCE((SELECT SUM(m.montant) FROM mouvements_caisse m WHERE m.employe_id=u.id AND m.statut='approuvee' AND m.type='ajout'),0)
          - COALESCE((SELECT SUM(m.montant) FROM mouvements_caisse m WHERE m.employe_id=u.id AND m.statut='approuvee' AND m.type='retrait'),0)
          - COALESCE((SELECT SUM(e.montant) FROM encaissements e WHERE e.employe_id=u.id AND e.statut='approuvee'),0)
