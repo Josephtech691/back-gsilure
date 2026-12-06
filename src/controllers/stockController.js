@@ -70,7 +70,7 @@ const BAC_CTE = `
 
 /** POST /api/stocks — Nouveau dépôt */
 const ajouterDepot = async (req, res) => {
-  const { date_depot, quantite_kg, type_stock, poids_categorie, bac_numero, note } = req.body;
+  const { date_depot, quantite_kg, type_stock, poids_categorie, bac_numero, note, reduction_pct } = req.body;
 
   if (!quantite_kg || isNaN(quantite_kg) || Number(quantite_kg) <= 0)
     return res.status(400).json({ message: 'Quantité invalide.' });
@@ -78,18 +78,22 @@ const ajouterDepot = async (req, res) => {
     return res.status(400).json({ message: 'Type de stock requis.' });
   if (bac_numero && (bac_numero < 1 || bac_numero > 7))
     return res.status(400).json({ message: 'Numéro de bac invalide (1-7).' });
+  // Réduction optionnelle (en %) appliquée à la valeur d'achat de ce dépôt
+  const reduction = reduction_pct === undefined || reduction_pct === null || reduction_pct === '' ? 0 : Number(reduction_pct);
+  if (!Number.isFinite(reduction) || reduction < 0 || reduction > 100)
+    return res.status(400).json({ message: 'La réduction doit être comprise entre 0 et 100 %.' });
 
   try {
     const prix = await getPrixCourant(type_stock, poids_categorie);
     const valeur = parseFloat(quantite_kg) * prix;
 
     const r = await db.query(
-      `INSERT INTO stocks (date_depot, quantite_kg, prix_par_kg, type_stock, poids_categorie, bac_numero, note, created_by)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
-       RETURNING *, (quantite_kg * prix_par_kg) AS valeur_totale`,
+      `INSERT INTO stocks (date_depot, quantite_kg, prix_par_kg, type_stock, poids_categorie, bac_numero, note, created_by, reduction_pct)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+       RETURNING *, (quantite_kg * prix_par_kg * (1 - COALESCE(reduction_pct,0) / 100.0)) AS valeur_totale`,
       [date_depot || new Date().toISOString().split('T')[0],
        quantite_kg, prix, type_stock, poids_categorie || null,
-       bac_numero || null, note || null, req.user.id]
+       bac_numero || null, note || null, req.user.id, reduction]
     );
     res.status(201).json({ message: 'Dépôt enregistré.', depot: r.rows[0] });
   } catch (err) {
@@ -104,7 +108,7 @@ const listerDepots = async (req, res) => {
   try {
     let q = `
       SELECT s.*, u.nom || ' ' || u.prenom AS cree_par,
-             (s.quantite_kg * s.prix_par_kg) AS valeur_totale
+             (s.quantite_kg * s.prix_par_kg * (1 - COALESCE(s.reduction_pct,0) / 100.0)) AS valeur_totale
       FROM stocks s LEFT JOIN users u ON s.created_by = u.id
       WHERE 1=1`;
     const params = [];
@@ -163,7 +167,7 @@ const etatBacs = async (req, res) => {
 const totaux = await db.query(`
   SELECT
     COALESCE(SUM(s.quantite_kg), 0) AS total_kg_achete,
-    COALESCE(SUM(s.quantite_kg * s.prix_par_kg), 0) AS valeur_totale_achat,
+    COALESCE(SUM(s.quantite_kg * s.prix_par_kg * (1 - COALESCE(s.reduction_pct,0) / 100.0)), 0) AS valeur_totale_achat,
     (SELECT COALESCE(SUM(cv.kg_achetes), 0) FROM clients_vente cv) AS total_kg_vendu,
     (SELECT COALESCE(SUM(cv.montant_recu), 0) FROM clients_vente cv) AS total_encaisse,
     (SELECT COALESCE(SUM(p.kg_perdus), 0) FROM pertes_stock p) AS total_kg_perdu,
@@ -203,7 +207,7 @@ const resumeStock = async (req, res) => {
 const r = await db.query(`
   SELECT
     COALESCE(SUM(s.quantite_kg), 0) AS total_kg_achete,
-    COALESCE(SUM(s.quantite_kg * s.prix_par_kg), 0) AS valeur_totale_achat,
+    COALESCE(SUM(s.quantite_kg * s.prix_par_kg * (1 - COALESCE(s.reduction_pct,0) / 100.0)), 0) AS valeur_totale_achat,
     (SELECT COALESCE(SUM(cv.kg_achetes), 0) FROM clients_vente cv) AS total_kg_vendu,
     (SELECT COALESCE(SUM(cv.montant_recu), 0) FROM clients_vente cv) AS total_encaisse,
     (SELECT COALESCE(SUM(p.kg_perdus), 0) FROM pertes_stock p) AS total_kg_perdu,
