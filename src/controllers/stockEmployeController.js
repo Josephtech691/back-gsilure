@@ -19,7 +19,7 @@ const aujourdhui = () => new Date().toISOString().slice(0, 10);
  */
 function calculer(depots, mouvements, ventes) {
   const lots = depots.map((d) => ({
-    reduction: N(d.reduction_pct), id: d.id, date_depot: String(d.date_depot).slice(0, 10), type_stock: d.type_stock, poids_categorie: d.poids_categorie || null,
+    id: d.id, date_depot: String(d.date_depot).slice(0, 10), type_stock: d.type_stock, poids_categorie: d.poids_categorie || null,
     bac: d.bac_numero == null ? null : Number(d.bac_numero), qte: N(d.quantite_kg), prix: N(d.prix_par_kg),
     reste: N(d.quantite_kg), perdu: 0, retire: 0, vendu: 0, created_at: d.created_at,
   }));
@@ -67,7 +67,7 @@ function calculer(depots, mouvements, ventes) {
   const somme = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
   const totaux = {
     total_kg_achete: somme(lots, (l) => l.qte),
-    valeur_totale_achat: somme(lots, (l) => l.qte * l.prix * (1 - l.reduction / 100)),
+    valeur_totale_achat: somme(lots, (l) => l.qte * l.prix),
     total_kg_perdu: somme(lots, (l) => l.perdu),
     total_kg_retire: somme(lots, (l) => l.retire),
     total_kg_vendu: somme(lots, (l) => l.vendu),
@@ -80,7 +80,7 @@ function calculer(depots, mouvements, ventes) {
     const L = lots.filter((l) => l.bac === n);
     bacs_resume.push({
       bac_numero: n, kg_entre: somme(L, (l) => l.qte), kg_perdu_bac: somme(L, (l) => l.perdu), kg_retire_bac: somme(L, (l) => l.retire),
-      kg_vendu_bac: somme(L, (l) => l.vendu), kg_disponible_bac: somme(L, (l) => l.reste), valeur_restante: somme(L, (l) => l.reste * l.prix * (1 - l.reduction / 100)),
+      kg_vendu_bac: somme(L, (l) => l.vendu), kg_disponible_bac: somme(L, (l) => l.reste), valeur_restante: somme(L, (l) => l.reste * l.prix),
     });
   }
   const sansBac = lots.filter((l) => l.bac == null);
@@ -116,7 +116,7 @@ function calculer(depots, mouvements, ventes) {
 
 async function charger(emp) {
   const [dep, mov, ventes] = await Promise.all([
-    db.query(`SELECT id, date_depot::text AS date_depot, quantite_kg, prix_par_kg, reduction_pct, type_stock, poids_categorie, bac_numero, note, created_at
+    db.query(`SELECT id, date_depot::text AS date_depot, quantite_kg, prix_par_kg, type_stock, poids_categorie, bac_numero, note, created_at
               FROM stocks_employe WHERE employe_id = $1 ORDER BY date_depot ASC, created_at ASC, id ASC`, [emp]),
     db.query(`SELECT id, type, quantite_kg, bac_numero, date_mouvement::text AS date_mouvement
               FROM mouvements_stock_employe WHERE employe_id = $1 AND type IN ('perte','retrait')
@@ -149,7 +149,7 @@ exports.bacs = async (req, res) => {
 
 exports.list = async (req, res) => {
   try {
-    const r = await db.query('SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg * (1 - COALESCE(reduction_pct,0) / 100.0)) AS valeur_totale FROM stocks_employe WHERE employe_id = $1 ORDER BY stocks_employe.date_depot DESC, stocks_employe.created_at DESC', [uid(req)]);
+    const r = await db.query('SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg) AS valeur_totale FROM stocks_employe WHERE employe_id = $1 ORDER BY stocks_employe.date_depot DESC, stocks_employe.created_at DESC', [uid(req)]);
     res.json(r.rows);
   } catch (e) { erreur(res, 'list', e); }
 };
@@ -162,11 +162,14 @@ exports.add = async (req, res) => {
   if (date_depot && !/^\d{4}-\d{2}-\d{2}$/.test(String(date_depot))) return res.status(400).json({ message: 'Date invalide' });
   try {
     const id = uid(req);
+    const brut = Number(quantite_kg);
+    const net = Math.round(brut * (1 - reduction / 100) * 1000) / 1000;
+    if (!(net > 0)) return res.status(400).json({ message: 'La quantité nette après réduction doit être supérieure à 0.' });
     const p = await db.query(`SELECT prix_par_kg FROM prix_stock_employe WHERE employe_id=$1 AND type_stock=$2 AND COALESCE(poids_categorie,'')=$3`, [id, type_stock, poids_categorie || '']);
     const prix = Number(p.rows[0]?.prix_par_kg || 2500);
     const r = await db.query(
-      'INSERT INTO stocks_employe(employe_id,date_depot,quantite_kg,prix_par_kg,type_stock,poids_categorie,bac_numero,note,reduction_pct) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *',
-      [id, date_depot || aujourdhui(), quantite_kg, prix, type_stock, poids_categorie || null, bac_numero || null, note || null, reduction]);
+      'INSERT INTO stocks_employe(employe_id,date_depot,quantite_kg,prix_par_kg,type_stock,poids_categorie,bac_numero,note,reduction_pct,quantite_brute_kg) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *',
+      [id, date_depot || aujourdhui(), net, prix, type_stock, poids_categorie || null, bac_numero || null, note || null, reduction, brut]);
     res.status(201).json({ message: 'Dépôt ajouté à votre stock privé', depot: r.rows[0] });
   } catch (e) { erreur(res, 'add', e); }
 };
@@ -193,7 +196,7 @@ exports.movement = async (req, res) => {
 exports.history = async (req, res) => {
   try {
     const [s, m] = await Promise.all([
-      db.query("SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg * (1 - COALESCE(reduction_pct,0) / 100.0)) AS valeur_totale, 'depot' AS type_mouvement FROM stocks_employe WHERE employe_id=$1", [uid(req)]),
+      db.query("SELECT *, date_depot::text AS date_depot, (quantite_kg * prix_par_kg) AS valeur_totale, 'depot' AS type_mouvement FROM stocks_employe WHERE employe_id=$1", [uid(req)]),
       db.query("SELECT *, date_mouvement::text AS date_mouvement, type AS type_mouvement FROM mouvements_stock_employe WHERE employe_id=$1 AND type IN ('perte','retrait')", [uid(req)]),
     ]);
     res.json([...s.rows, ...m.rows].sort((a, b) => String(b.date_depot || b.date_mouvement).localeCompare(String(a.date_depot || a.date_mouvement))));
