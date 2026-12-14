@@ -5,6 +5,15 @@ const cors = require('cors');
 
 const app = express();
 
+// Aucune mise en cache des réponses de l'API : toujours des données fraîches, jamais de 304 périmé.
+app.set('etag', false);
+app.use((req, res, next) => {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+  next();
+});
+
 const allowedOrigins = [
   process.env.FRONTEND_URL,
   'https://gsilure.vercel.app',
