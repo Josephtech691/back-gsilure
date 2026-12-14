@@ -5,7 +5,8 @@ const db = require('../config/db');
 const { cloudinary, assertCloudinaryConfigured } = require('../config/cloudinary');
 
 const SALT_ROUNDS = 10;
-const TOKEN_EXPIRY = '8h';
+// La session dure jusqu'à la déconnexion volontaire de l'utilisateur (pas d'expiration automatique).
+const TOKEN_EXPIRY = '3650d';
 
 const login = async (req, res) => {
   const { email, password } = req.body;
