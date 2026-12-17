@@ -1,6 +1,27 @@
 const db = require('../config/db');
 
 const uid = (req) => req.user.id;
+
+// Transferts entre bacs du stock privé (table créée automatiquement si elle n'existe pas encore)
+const SQL_TRANSFERTS = `
+CREATE TABLE IF NOT EXISTS transferts_stock_employe (
+  id              BIGSERIAL PRIMARY KEY,
+  employe_id      UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  date_transfert  DATE NOT NULL DEFAULT CURRENT_DATE,
+  bac_source      SMALLINT NOT NULL CHECK (bac_source BETWEEN 1 AND 7),
+  bac_destination SMALLINT NOT NULL CHECK (bac_destination BETWEEN 1 AND 7),
+  quantite_kg     NUMERIC(12,3) NOT NULL CHECK (quantite_kg > 0),
+  commentaire     TEXT,
+  created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (bac_source <> bac_destination)
+);
+CREATE INDEX IF NOT EXISTS idx_transferts_stock_employe ON transferts_stock_employe(employe_id, date_transfert DESC);`;
+let tableTransfertsPrete = null;
+const assurerTable = () => {
+  if (!tableTransfertsPrete) tableTransfertsPrete = db.query(SQL_TRANSFERTS).catch((e) => { tableTransfertsPrete = null; throw e; });
+  return tableTransfertsPrete;
+};
+assurerTable().catch(() => {});
 const N = (v) => Number(v || 0);
 const EPS = 1e-9;
 const aujourdhui = () => new Date().toISOString().slice(0, 10);
@@ -17,11 +38,11 @@ const aujourdhui = () => new Date().toISOString().slice(0, 10);
  *  - Si la vente indique des bacs, ces bacs sont consommés en priorité.
  * Fonction pure : testable sans base de données.
  */
-function calculer(depots, mouvements, ventes) {
+function calculer(depots, mouvements, ventes, transferts = []) {
   const lots = depots.map((d) => ({
     id: d.id, date_depot: String(d.date_depot).slice(0, 10), type_stock: d.type_stock, poids_categorie: d.poids_categorie || null,
     bac: d.bac_numero == null ? null : Number(d.bac_numero), qte: N(d.quantite_kg), prix: N(d.prix_par_kg),
-    reste: N(d.quantite_kg), perdu: 0, retire: 0, vendu: 0, created_at: d.created_at,
+    reste: N(d.quantite_kg), perdu: 0, retire: 0, vendu: 0, created_at: d.created_at, virtuel: false, transfere_out: 0,
   }));
 
   const consommer = (liste, max, champ) => {
@@ -33,6 +54,24 @@ function calculer(depots, mouvements, ventes) {
     }
     return total;
   };
+
+  // 0) transferts entre bacs : la quantité déplacée quitte les lots les plus anciens du bac de départ
+  //    et devient un lot « virtuel » dans le bac d'arrivée (il garde la date de dépôt d'origine,
+  //    donc les mêmes règles de date pour les ventes). Traités en premier, dans l'ordre chronologique.
+  for (const t of transferts) {
+    let aDeplacer = N(t.quantite_kg);
+    const src = Number(t.bac_source); const dst = Number(t.bac_destination);
+    const nouveaux = [];
+    for (const l of lots.filter((x) => x.bac === src)) {
+      if (aDeplacer <= EPS) break;
+      const pris = Math.min(l.reste, aDeplacer);
+      if (pris > EPS) {
+        l.reste -= pris; l.transfere_out += pris; aDeplacer -= pris;
+        nouveaux.push({ ...l, bac: dst, qte: pris, reste: pris, perdu: 0, retire: 0, vendu: 0, virtuel: true, transfere_out: 0 });
+      }
+    }
+    lots.push(...nouveaux);
+  }
 
   // 1) pertes et retraits
   for (const m of mouvements) {
@@ -66,8 +105,8 @@ function calculer(depots, mouvements, ventes) {
 
   const somme = (arr, f) => arr.reduce((a, x) => a + f(x), 0);
   const totaux = {
-    total_kg_achete: somme(lots, (l) => l.qte),
-    valeur_totale_achat: somme(lots, (l) => l.qte * l.prix),
+    total_kg_achete: somme(lots.filter((l) => !l.virtuel), (l) => l.qte),
+    valeur_totale_achat: somme(lots.filter((l) => !l.virtuel), (l) => l.qte * l.prix),
     total_kg_perdu: somme(lots, (l) => l.perdu),
     total_kg_retire: somme(lots, (l) => l.retire),
     total_kg_vendu: somme(lots, (l) => l.vendu),
@@ -79,11 +118,13 @@ function calculer(depots, mouvements, ventes) {
   for (let n = 1; n <= 7; n++) {
     const L = lots.filter((l) => l.bac === n);
     bacs_resume.push({
-      bac_numero: n, kg_entre: somme(L, (l) => l.qte), kg_perdu_bac: somme(L, (l) => l.perdu), kg_retire_bac: somme(L, (l) => l.retire),
+      bac_numero: n, kg_entre: somme(L.filter((l) => !l.virtuel), (l) => l.qte),
+      kg_transfere_in: somme(L.filter((l) => l.virtuel), (l) => l.qte), kg_transfere_out: somme(L, (l) => l.transfere_out),
+      kg_perdu_bac: somme(L, (l) => l.perdu), kg_retire_bac: somme(L, (l) => l.retire),
       kg_vendu_bac: somme(L, (l) => l.vendu), kg_disponible_bac: somme(L, (l) => l.reste), valeur_restante: somme(L, (l) => l.reste * l.prix),
     });
   }
-  const sansBac = lots.filter((l) => l.bac == null);
+  const sansBac = lots.filter((l) => l.bac == null && !l.virtuel);
   const sans_bac = { kg_entre: somme(sansBac, (l) => l.qte), kg_vendu: somme(sansBac, (l) => l.vendu), kg_disponible: somme(sansBac, (l) => l.reste) };
 
   // Lignes « bac / type / catégorie » (même forme que la vue admin)
@@ -105,7 +146,7 @@ function calculer(depots, mouvements, ventes) {
   }).sort((a, b) => a.bac_numero - b.bac_numero || (a.dernier_depot < b.dernier_depot ? 1 : -1));
 
   const types = new Map();
-  for (const l of lots) {
+  for (const l of lots.filter((x) => !x.virtuel)) {
     const k = `${l.type_stock}|${l.poids_categorie || ''}`;
     const t = types.get(k) || { type_stock: l.type_stock, poids_categorie: l.poids_categorie, total_achete: 0, kg: 0, dernier_prix: 0 };
     t.total_achete += l.qte; t.kg = t.total_achete; t.dernier_prix = l.prix; types.set(k, t);
@@ -115,7 +156,8 @@ function calculer(depots, mouvements, ventes) {
 }
 
 async function charger(emp) {
-  const [dep, mov, ventes] = await Promise.all([
+  await assurerTable();
+  const [dep, mov, ventes, trans] = await Promise.all([
     db.query(`SELECT id, date_depot::text AS date_depot, quantite_kg, prix_par_kg, type_stock, poids_categorie, bac_numero, note, created_at
               FROM stocks_employe WHERE employe_id = $1 ORDER BY date_depot ASC, created_at ASC, id ASC`, [emp]),
     db.query(`SELECT id, type, quantite_kg, bac_numero, date_mouvement::text AS date_mouvement
@@ -125,8 +167,10 @@ async function charger(emp) {
               FROM clients_vente cv JOIN ventes_journees vj ON vj.id = cv.journee_id
               WHERE (cv.caisse_attribution_id = $1 OR (cv.caisse_attribution_id IS NULL AND vj.employe_id = $1))
               ORDER BY vj.date_vente ASC, cv.heure_approx ASC NULLS LAST, cv.created_at ASC`, [emp]),
+    db.query(`SELECT id, date_transfert::text AS date_transfert, bac_source, bac_destination, quantite_kg
+              FROM transferts_stock_employe WHERE employe_id = $1 ORDER BY date_transfert ASC, created_at ASC, id ASC`, [emp]),
   ]);
-  const calc = calculer(dep.rows, mov.rows, ventes.rows);
+  const calc = calculer(dep.rows, mov.rows, ventes.rows, trans.rows);
   calc.mouvements = mov.rows;
   return calc;
 }
@@ -266,4 +310,48 @@ exports.deleteMovement = async (req, res) => {
     if (!r.rowCount) return res.status(404).json({ message: 'Mouvement introuvable' });
     res.json({ message: 'Mouvement supprimé et stock recalculé' });
   } catch (e) { erreur(res, 'deleteMovement', e, 'Suppression impossible'); }
+};
+
+// ─── Transferts de stock entre bacs (stock privé) ───
+exports.listTransferts = async (req, res) => {
+  try {
+    await assurerTable();
+    const r = await db.query('SELECT *, date_transfert::text AS date_transfert FROM transferts_stock_employe WHERE employe_id = $1 ORDER BY date_transfert DESC, created_at DESC LIMIT 200', [uid(req)]);
+    res.json(r.rows);
+  } catch (e) { erreur(res, 'listTransferts', e, 'Impossible de charger les transferts'); }
+};
+
+exports.addTransfert = async (req, res) => {
+  const src = Number(req.body.bac_source); const dst = Number(req.body.bac_destination); const kg = Number(req.body.quantite_kg);
+  const commentaire = String(req.body.commentaire || '').trim();
+  const date = req.body.date_transfert || aujourdhui();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date)) || Number.isNaN(Date.parse(`${date}T00:00:00Z`))) return res.status(400).json({ message: 'Sélectionne une date de transfert valide.' });
+  if (!Number.isInteger(src) || src < 1 || src > 7) return res.status(400).json({ message: 'Choisis le bac à retirer (1 à 7).' });
+  if (!Number.isInteger(dst) || dst < 1 || dst > 7) return res.status(400).json({ message: 'Choisis le bac de destination (1 à 7).' });
+  if (src === dst) return res.status(400).json({ message: 'Le bac de départ et le bac de destination doivent être différents.' });
+  if (!Number.isFinite(kg) || kg <= 0) return res.status(400).json({ message: 'La quantité doit être supérieure à 0 kg.' });
+  if (commentaire.length > 500) return res.status(400).json({ message: 'Le commentaire ne doit pas dépasser 500 caractères.' });
+  try {
+    const c = await charger(uid(req));
+    const dispo = c.bacs_resume[src - 1].kg_disponible_bac;
+    if (kg > dispo + 0.0005) return res.status(400).json({ message: `Stock insuffisant dans le bac ${src}. Disponible : ${dispo.toFixed(2)} kg.` });
+    const r = await db.query(
+      'INSERT INTO transferts_stock_employe(employe_id,date_transfert,bac_source,bac_destination,quantite_kg,commentaire) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
+      [uid(req), date, src, dst, kg, commentaire || null]);
+    res.status(201).json({ message: `${kg} kg transférés du bac ${src} vers le bac ${dst}.`, transfert: r.rows[0] });
+  } catch (e) { erreur(res, 'addTransfert', e, 'Transfert impossible'); }
+};
+
+exports.deleteTransfert = async (req, res) => {
+  try {
+    await assurerTable();
+    const t = await db.query('SELECT * FROM transferts_stock_employe WHERE id=$1 AND employe_id=$2', [req.params.id, uid(req)]);
+    if (!t.rows.length) return res.status(404).json({ message: 'Transfert introuvable.' });
+    const c = await charger(uid(req));
+    const dst = Number(t.rows[0].bac_destination); const kg = N(t.rows[0].quantite_kg);
+    const restant = c.bacs_resume[dst - 1].kg_disponible_bac;
+    if (kg > restant + 0.0005) return res.status(400).json({ message: `Impossible d'annuler : le bac ${dst} n'a plus assez de stock (${Math.max(0, restant).toFixed(2)} kg restants) car une partie a déjà été vendue, perdue ou retirée.` });
+    await db.query('DELETE FROM transferts_stock_employe WHERE id=$1 AND employe_id=$2', [req.params.id, uid(req)]);
+    res.json({ message: 'Transfert annulé : les quantités sont revenues dans leurs bacs d’origine.' });
+  } catch (e) { erreur(res, 'deleteTransfert', e, 'Annulation impossible'); }
 };

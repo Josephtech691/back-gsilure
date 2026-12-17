@@ -14,6 +14,30 @@ async function getPrixCourant(type_stock, poids_categorie) {
 }
 
 
+// ─── Transferts de stock entre bacs ───
+// Table créée automatiquement si elle n'existe pas encore (elle est lue par BAC_CTE ci-dessous).
+const SQL_TRANSFERTS = `
+CREATE TABLE IF NOT EXISTS transferts_stock (
+  id               UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+  date_transfert   DATE NOT NULL DEFAULT CURRENT_DATE,
+  bac_source       SMALLINT NOT NULL CHECK (bac_source BETWEEN 1 AND 7),
+  bac_destination  SMALLINT NOT NULL CHECK (bac_destination BETWEEN 1 AND 7),
+  quantite_kg      NUMERIC(12,3) NOT NULL CHECK (quantite_kg > 0),
+  commentaire      TEXT,
+  effectue_par     UUID,
+  created_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  CHECK (bac_source <> bac_destination)
+);
+CREATE INDEX IF NOT EXISTS idx_transferts_stock_date ON transferts_stock(date_transfert DESC);`;
+let tableTransfertsPrete = null;
+const assurerTableTransferts = () => {
+  if (!tableTransfertsPrete) {
+    tableTransfertsPrete = db.query(SQL_TRANSFERTS).catch((e) => { tableTransfertsPrete = null; throw e; });
+  }
+  return tableTransfertsPrete;
+};
+assurerTableTransferts().catch(() => {}); // création anticipée au démarrage du serveur
+
 // ─── Calcul unique du stock restant par bac (utilisé par la vue bacs ET par le contrôle des retraits) ───
 // Pour chaque bac : entrées − pertes − retraits − ventes affectées au bac.
 // Les anciennes ventes SANS répartition sont imputées dans l'ordre des bacs, mais seulement
@@ -23,6 +47,8 @@ const BAC_CTE = `
   ent AS (SELECT bac_numero, SUM(quantite_kg) AS kg FROM stocks WHERE bac_numero IS NOT NULL GROUP BY bac_numero),
   per AS (SELECT bac_numero, SUM(kg_perdus) AS kg FROM pertes_stock WHERE bac_numero IS NOT NULL GROUP BY bac_numero),
   ret AS (SELECT bac_numero, SUM(quantite_kg) AS kg FROM retraits_stock GROUP BY bac_numero),
+  tin AS (SELECT bac_destination AS bac_numero, SUM(quantite_kg) AS kg FROM transferts_stock GROUP BY bac_destination),
+  tout AS (SELECT bac_source AS bac_numero, SUM(quantite_kg) AS kg FROM transferts_stock GROUP BY bac_source),
   vrep AS (
     -- La répartition de chaque vente est mise à l'échelle des kg réellement vendus (kg_achetes),
     -- car une vente modifiée après coup peut avoir une répartition devenue obsolète.
@@ -47,11 +73,15 @@ const BAC_CTE = `
            COALESCE(per.kg,0) AS kg_perdu_bac,
            COALESCE(ret.kg,0) AS kg_retire_bac,
            COALESCE(vrep.kg,0) AS kg_vendu_bac,
-           COALESCE(ent.kg,0) - COALESCE(per.kg,0) - COALESCE(ret.kg,0) - COALESCE(vrep.kg,0) AS residuel
+           COALESCE(tin.kg,0) AS kg_transfere_in,
+           COALESCE(tout.kg,0) AS kg_transfere_out,
+           COALESCE(ent.kg,0) + COALESCE(tin.kg,0) - COALESCE(tout.kg,0) - COALESCE(per.kg,0) - COALESCE(ret.kg,0) - COALESCE(vrep.kg,0) AS residuel
     FROM bacs b
     LEFT JOIN ent  ON ent.bac_numero  = b.bac_numero
     LEFT JOIN per  ON per.bac_numero  = b.bac_numero
     LEFT JOIN ret  ON ret.bac_numero  = b.bac_numero
+    LEFT JOIN tin  ON tin.bac_numero  = b.bac_numero
+    LEFT JOIN tout ON tout.bac_numero = b.bac_numero
     LEFT JOIN vrep ON vrep.bac_numero = b.bac_numero
   ),
   alloc AS (
@@ -129,6 +159,7 @@ const listerDepots = async (req, res) => {
 /** GET /api/stocks/bacs — Vue par bac (état actuel) */
 const etatBacs = async (req, res) => {
   try {
+    await assurerTableTransferts();
     // Lignes par bac/type/catégorie + stock restant du bac (calcul unique, cohérent avec le total)
     const entrees = await db.query(`
       ${BAC_CTE}
@@ -286,6 +317,7 @@ const retirerStock = async (req, res) => {
   if (commentaire.length > 500)
     return res.status(400).json({ message: 'Le commentaire ne doit pas dépasser 500 caractères.' });
 
+  await assurerTableTransferts();
   const client = await db.getClient();
   try {
     await client.query('BEGIN');
@@ -380,4 +412,89 @@ const supprimerDepot = async (req, res) => {
   } catch (err) { res.status(500).json({ message: 'Erreur serveur.' }); }
 };
 
-module.exports = { BAC_CTE, ajouterDepot, listerDepots, etatBacs, resumeStock, listerPrix, modifierPrix, retirerStock, listerRetraitsStock, supprimerRetraitStock, supprimerDepot };
+
+/** GET /api/stocks/transferts — historique des transferts entre bacs */
+const listerTransferts = async (req, res) => {
+  try {
+    await assurerTableTransferts();
+    const r = await db.query(`
+      SELECT t.*, t.date_transfert::text AS date_transfert, u.nom || ' ' || u.prenom AS effectue_par_nom
+      FROM transferts_stock t LEFT JOIN users u ON u.id = t.effectue_par
+      ORDER BY t.date_transfert DESC, t.created_at DESC LIMIT 200`);
+    res.json(r.rows);
+  } catch (err) {
+    console.error('listerTransferts:', err);
+    res.status(500).json({ message: 'Impossible de charger les transferts.', detail: err.message });
+  }
+};
+
+/** POST /api/stocks/transferts — déplace du stock disponible d'un bac vers un autre */
+const creerTransfert = async (req, res) => {
+  const src = Number(req.body.bac_source);
+  const dst = Number(req.body.bac_destination);
+  const kg = Number(req.body.quantite_kg);
+  const commentaire = String(req.body.commentaire || '').trim();
+  const date = req.body.date_transfert || new Date().toISOString().split('T')[0];
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date)) || Number.isNaN(Date.parse(`${date}T00:00:00Z`)))
+    return res.status(400).json({ message: 'Sélectionne une date de transfert valide.' });
+  if (!Number.isInteger(src) || src < 1 || src > 7) return res.status(400).json({ message: 'Choisis le bac à retirer (1 à 7).' });
+  if (!Number.isInteger(dst) || dst < 1 || dst > 7) return res.status(400).json({ message: 'Choisis le bac de destination (1 à 7).' });
+  if (src === dst) return res.status(400).json({ message: 'Le bac de départ et le bac de destination doivent être différents.' });
+  if (!Number.isFinite(kg) || kg <= 0) return res.status(400).json({ message: 'La quantité doit être supérieure à 0 kg.' });
+  if (commentaire.length > 500) return res.status(400).json({ message: 'Le commentaire ne doit pas dépasser 500 caractères.' });
+
+  await assurerTableTransferts();
+  const client = await db.getClient();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [741025]); // même verrou que les retraits
+    const dispo = await client.query(`${BAC_CTE} SELECT kg_disponible_bac FROM bac_final WHERE bac_numero = $1`, [src]);
+    const disponible = Math.max(0, Number(dispo.rows[0]?.kg_disponible_bac || 0));
+    if (kg > disponible + 0.0001) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ message: `Stock insuffisant dans le bac ${src}. Disponible : ${disponible.toFixed(2)} kg.`, disponible_kg: disponible });
+    }
+    const r = await client.query(
+      `INSERT INTO transferts_stock (date_transfert, bac_source, bac_destination, quantite_kg, commentaire, effectue_par)
+       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+      [date, src, dst, kg, commentaire || null, req.user.id]);
+    await client.query('COMMIT');
+    res.status(201).json({ message: `${kg} kg transférés du bac ${src} vers le bac ${dst}.`, transfert: r.rows[0] });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('creerTransfert:', err);
+    res.status(500).json({ message: 'Transfert impossible.', detail: err.message });
+  } finally {
+    client.release();
+  }
+};
+
+/** DELETE /api/stocks/transferts/:id — annule un transfert (refusé si le stock reçu a déjà été utilisé) */
+const supprimerTransfert = async (req, res) => {
+  await assurerTableTransferts();
+  const client = await db.getClient();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1)', [741025]);
+    const t = await client.query('SELECT * FROM transferts_stock WHERE id = $1', [req.params.id]);
+    if (!t.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ message: 'Transfert introuvable.' }); }
+    const { bac_destination: dst, quantite_kg } = t.rows[0];
+    const dispo = await client.query(`${BAC_CTE} SELECT kg_disponible_brut FROM bac_final WHERE bac_numero = $1`, [dst]);
+    const restantDest = Number(dispo.rows[0]?.kg_disponible_brut || 0);
+    if (Number(quantite_kg) > restantDest + 0.0001) {
+      await client.query('ROLLBACK');
+      return res.status(400).json({ message: `Impossible d'annuler : le bac ${dst} n'a plus assez de stock (${Math.max(0, restantDest).toFixed(2)} kg restants) car une partie a déjà été vendue, perdue ou retirée.` });
+    }
+    await client.query('DELETE FROM transferts_stock WHERE id = $1', [req.params.id]);
+    await client.query('COMMIT');
+    res.json({ message: 'Transfert annulé : les quantités sont revenues dans leurs bacs d’origine.' });
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    console.error('supprimerTransfert:', err);
+    res.status(500).json({ message: 'Annulation impossible.', detail: err.message });
+  } finally {
+    client.release();
+  }
+};
+
+module.exports = { BAC_CTE, assurerTableTransferts, listerTransferts, creerTransfert, supprimerTransfert, ajouterDepot, listerDepots, etatBacs, resumeStock, listerPrix, modifierPrix, retirerStock, listerRetraitsStock, supprimerRetraitStock, supprimerDepot };

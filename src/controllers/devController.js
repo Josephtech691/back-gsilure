@@ -1,7 +1,7 @@
 const bcrypt = require('bcryptjs');
 const db = require('../config/db');
 const { logError, ensureTable } = require('../services/errorLogger');
-const { BAC_CTE } = require('./stockController');
+const { BAC_CTE, assurerTableTransferts } = require('./stockController');
 
 const r2 = (v) => Math.round(Number(v || 0) * 100) / 100;
 
@@ -102,6 +102,7 @@ async function lancerControle(id, titre, fn) {
 
 /** GET /api/dev/integrite */
 const integrite = async (req, res) => {
+  await assurerTableTransferts().catch(() => {});
   const controles = await Promise.all([
     lancerControle('stock_global', 'Stock global = somme des bacs', async () => {
       const bacs = (await db.query(`${BAC_CTE} SELECT * FROM bac_final ORDER BY bac_numero`)).rows;

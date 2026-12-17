@@ -1,7 +1,7 @@
 const db = require('../config/db');
 const { validate: isUuid } = require('uuid');
 const { getConfig: getPeriodeConfig } = require('./periodeController');
-const { BAC_CTE } = require('./stockController');
+const { BAC_CTE, assurerTableTransferts } = require('./stockController');
 const PRIX_KG = 2500;
 
 const today = () => new Date().toISOString().split('T')[0];
@@ -492,6 +492,7 @@ const graphiqueEmploye = async (req, res) => {
     const totalRetire = await db.query(`SELECT COALESCE(SUM(quantite_kg), 0) AS total FROM retraits_stock`);
 
     // Kg vendus et kg restants par bac (même calcul que la page Stocks & Bacs de l'admin)
+    await assurerTableTransferts();
     const bacsStock = await db.query(`${BAC_CTE} SELECT bac_numero, kg_entre, (kg_vendu_bac + kg_vendu_ancien) AS kg_vendu, kg_disponible_bac AS kg_restant FROM bac_final ORDER BY bac_numero`);
 
     const totaux = ventes.rows.reduce((acc, r) => ({
