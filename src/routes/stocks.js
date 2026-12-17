@@ -12,6 +12,9 @@ router.post('/', authenticate, adminOnly, ctrl.ajouterDepot);
 router.get('/retraits', authenticate, adminOnly, ctrl.listerRetraitsStock);
 router.post('/retraits', authenticate, adminOnly, ctrl.retirerStock);
 router.delete('/retraits/:id', authenticate, adminOnly, ctrl.supprimerRetraitStock);
+router.get('/transferts', authenticate, adminOnly, ctrl.listerTransferts);
+router.post('/transferts', authenticate, adminOnly, ctrl.creerTransfert);
+router.delete('/transferts/:id', authenticate, adminOnly, ctrl.supprimerTransfert);
 router.delete('/:id', authenticate, adminOnly, ctrl.supprimerDepot);
 
 module.exports = router;
