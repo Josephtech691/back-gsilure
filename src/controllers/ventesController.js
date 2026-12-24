@@ -525,7 +525,7 @@ const graphiqueEmploye = async (req, res) => {
         total_kg_perdu: parseFloat(totalPerdu.rows[0].total),
         total_kg_retire: parseFloat(totalRetire.rows[0].total),
         bacs: bacsStock.rows.map(b => ({ bac_numero: Number(b.bac_numero), kg_entre: parseFloat(b.kg_entre), kg_vendu: parseFloat(b.kg_vendu), kg_restant: parseFloat(b.kg_restant) })),
-        total_kg_restant: Math.max(0, stock.rows.reduce((s,r) => s+parseFloat(r.total_kg||0), 0) - parseFloat(totalVendu.rows[0].total) - parseFloat(totalPerdu.rows[0].total) - parseFloat(totalRetire.rows[0].total)),
+        total_kg_restant: stock.rows.reduce((s,r) => s+parseFloat(r.total_kg||0), 0) - parseFloat(totalVendu.rows[0].total) - parseFloat(totalPerdu.rows[0].total) - parseFloat(totalRetire.rows[0].total),
       },
       caisse_cumulee: compteRattache ? { ventes: 0, ajouts: 0, retraits: 0, encaissements: 0 } : {
         ventes: parseFloat(cumulVentes.rows[0].total),
@@ -612,7 +612,7 @@ const dashboard = async (req, res) => {
               WHERE e2.employe_id = u.id AND e2.statut = 'approuvee'
                 AND e2.date_encaissement >= $1::date AND e2.date_encaissement <= $2::date)
                 AS periode_verse_patron,
-             (SELECT GREATEST(0,
+             (SELECT (
                 COALESCE((SELECT SUM(cv3.montant_recu) FROM ventes_journees vj3 JOIN clients_vente cv3 ON cv3.journee_id = vj3.id
                           WHERE cv3.caisse_attribution_id = u.id AND vj3.date_vente < $1::date), 0)
                 + COALESCE((SELECT SUM(mc4.montant) FROM mouvements_caisse mc4
@@ -641,7 +641,7 @@ const dashboard = async (req, res) => {
       // Le stock de départ est le stock réel à la fin de la veille du début de période.
       const stockDebut = await db.query(`
         SELECT
-          GREATEST(0,
+          (
             COALESCE((SELECT SUM(s.quantite_kg) FROM stocks s WHERE s.date_depot < $1::date), 0)
             - COALESCE((SELECT SUM(cv.kg_achetes) FROM ventes_journees vj JOIN clients_vente cv ON cv.journee_id = vj.id WHERE vj.date_vente < $1::date), 0)
             - COALESCE((SELECT SUM(p.kg_perdus) FROM pertes_stock p WHERE p.date_perte < $1::date), 0)
@@ -669,7 +669,7 @@ const dashboard = async (req, res) => {
         total_kg_retire: retire,
         kg_stock_avant_periode: debut,
         kg_ajoutes_periode: ajoute,
-        reste_kg: Math.max(0, debut + ajoute - vendu - perdu - retire),
+        reste_kg: debut + ajoute - vendu - perdu - retire,
       };
     } else {
       const r = await db.query(`
@@ -687,7 +687,7 @@ const dashboard = async (req, res) => {
         total_kg_vendu: vendu,
         total_kg_perdu: perdu,
         total_kg_retire: retire,
-        reste_kg: Math.max(0, achete - vendu - perdu - retire),
+        reste_kg: achete - vendu - perdu - retire,
       };
     }
 

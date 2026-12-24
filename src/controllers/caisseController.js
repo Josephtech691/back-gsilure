@@ -6,12 +6,14 @@ const cashBalancesSql = `
     FROM users
     WHERE role='employee' AND actif=TRUE AND rattache_a_id IS NULL
   ), ventes AS (
-    SELECT owner.id AS employe_id, COALESCE(SUM(cv.montant_recu),0) AS total
-    FROM employes owner
-    LEFT JOIN users u ON (u.id=owner.id OR u.rattache_a_id=owner.id)
-    LEFT JOIN ventes_journees vj ON vj.employe_id=u.id
-    LEFT JOIN clients_vente cv ON cv.journee_id=vj.id
-    GROUP BY owner.id
+    -- Même règle que le tableau de bord : chaque vente va dans la caisse à laquelle elle est attribuée
+    -- (à défaut : le compte principal du vendeur).
+    SELECT COALESCE(cv.caisse_attribution_id, COALESCE(s.rattache_a_id, s.id)) AS employe_id,
+           COALESCE(SUM(cv.montant_recu),0) AS total
+    FROM clients_vente cv
+    JOIN ventes_journees vj ON vj.id=cv.journee_id
+    JOIN users s ON s.id=vj.employe_id
+    GROUP BY 1
   ), ajouts AS (
     SELECT employe_id, COALESCE(SUM(montant),0) AS total
     FROM mouvements_caisse WHERE statut='approuvee' AND type='ajout' GROUP BY employe_id
@@ -54,9 +56,10 @@ const resumeCaisse = async (req, res) => {
 };
 
 const historiqueCaisse = async (req, res) => {
-  const { date_debut, date_fin, type, employe_id, limit } = req.query;
+  const { date_debut, date_fin, type, employe_id, limit, sans_ventes } = req.query;
   const params = [];
   let where = ' WHERE 1=1';
+  if (sans_ventes === '1' || sans_ventes === 'true') where += " AND h.categorie <> 'vente'"; // retraits, ajouts et versements uniquement
   if (date_debut) { params.push(date_debut); where += ` AND h.date_operation >= $${params.length}::date`; }
   if (date_fin) { params.push(date_fin); where += ` AND h.date_operation < ($${params.length}::date + INTERVAL '1 day')`; }
   if (type && ['entree','sortie'].includes(type)) { params.push(type); where += ` AND h.sens = $${params.length}`; }
@@ -78,7 +81,7 @@ const historiqueCaisse = async (req, res) => {
         FROM clients_vente cv
         JOIN ventes_journees vj ON vj.id=cv.journee_id
         JOIN users vendeur ON vendeur.id=vj.employe_id
-        JOIN users owner ON owner.id=COALESCE(vendeur.rattache_a_id,vendeur.id)
+        JOIN users owner ON owner.id=COALESCE(cv.caisse_attribution_id, COALESCE(vendeur.rattache_a_id,vendeur.id))
         WHERE owner.role='employee'
         UNION ALL
         SELECT mc.date_mouvement::date AS date_operation, mc.created_at AS horodatage,
@@ -145,8 +148,7 @@ const retirerCaisseAdmin = async (req, res) => {
     let allocations;
     if (portee === 'employe') {
       if (!employe_id) throw new Error('Sélectionnez un employé.');
-      if (Number(soldeMap.get(employe_id) || 0) + 0.00001 < total)
-        throw new Error(`Solde insuffisant. Solde disponible : ${Math.max(0, Number(soldeMap.get(employe_id)||0)).toLocaleString('fr-FR')} FCFA.`);
+      // Aucun blocage : si le solde est insuffisant, la caisse passe simplement en négatif.
       allocations = [{ employe_id, montant: total }];
     } else {
       // Partage strictement égal en centimes; les centimes restants sont attribués
@@ -158,11 +160,6 @@ const retirerCaisseAdmin = async (req, res) => {
         employe_id: e.id,
         montant: (base + (i < extra ? 1 : 0)) / 100,
       })).filter(x => x.montant > 0);
-      const insuffisant = allocations.find(a => (soldeMap.get(a.employe_id) || 0) + 0.00001 < a.montant);
-      if (insuffisant) {
-        const nom = locked.rows.find(e => e.id === insuffisant.employe_id);
-        throw new Error(`Retrait global impossible : la part égale de ${insuffisant.montant.toLocaleString('fr-FR')} FCFA dépasse la caisse disponible de ${nom?.prenom || 'un employé'}.`);
-      }
     }
 
     const op = await client.query(`

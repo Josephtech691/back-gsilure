@@ -132,9 +132,9 @@ const integrite = async (req, res) => {
     lancerControle('bac_negatif', 'Aucun bac négatif', async () => {
       const r = await db.query(`${BAC_CTE} SELECT bac_numero, kg_disponible_brut FROM bac_final WHERE kg_disponible_brut < -0.05 ORDER BY bac_numero`);
       if (!r.rows.length) return { statut: 'ok', resume: 'Aucun bac en négatif.', details: [] };
-      return { statut: 'error', resume: `${r.rows.length} bac(s) avec un stock négatif.`,
+      return { statut: 'warn', resume: `${r.rows.length} bac(s) avec un stock négatif (autorisé, à régulariser).`,
         details: r.rows.map(b => ({ libelle: `Bac ${b.bac_numero}`, valeur: `${r2(b.kg_disponible_brut)} kg` })),
-        conseil: 'Plus de sorties (pertes, retraits, ventes) que d’entrées dans ce bac : vérifier les dépôts ou les affectations.' };
+        conseil: 'Plus de sorties (pertes, retraits, transferts, ventes) que d’entrées dans ce bac : ajouter le dépôt manquant ou corriger l’affectation.' };
     }),
 
     lancerControle('ventes_repartition', 'Répartition des ventes = kg vendus', async () => {

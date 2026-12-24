@@ -55,31 +55,52 @@ function calculer(depots, mouvements, ventes, transferts = []) {
     return total;
   };
 
+  // ajust[n] : quantité qui n'est adossée à aucun lot (stock négatif) ; ajust[0] = « sans bac ».
+  // Un retrait / une perte / un transfert supérieur au stock ne bloque pas : le bac passe en négatif.
+  const ajust = Array(8).fill(0);
+  const deficitPerdu = Array(8).fill(0);
+  const deficitRetire = Array(8).fill(0);
+
   // 0) transferts entre bacs : la quantité déplacée quitte les lots les plus anciens du bac de départ
   //    et devient un lot « virtuel » dans le bac d'arrivée (il garde la date de dépôt d'origine,
   //    donc les mêmes règles de date pour les ventes). Traités en premier, dans l'ordre chronologique.
   for (const t of transferts) {
-    let aDeplacer = N(t.quantite_kg);
+    const total = N(t.quantite_kg);
+    let aDeplacer = total;
     const src = Number(t.bac_source); const dst = Number(t.bac_destination);
+    const sources = lots.filter((x) => x.bac === src);
     const nouveaux = [];
-    for (const l of lots.filter((x) => x.bac === src)) {
+    for (const l of sources) {
       if (aDeplacer <= EPS) break;
-      const pris = Math.min(l.reste, aDeplacer);
+      const pris = Math.min(Math.max(l.reste, 0), aDeplacer);
       if (pris > EPS) {
         l.reste -= pris; l.transfere_out += pris; aDeplacer -= pris;
         nouveaux.push({ ...l, bac: dst, qte: pris, reste: pris, perdu: 0, retire: 0, vendu: 0, virtuel: true, transfere_out: 0 });
       }
     }
+    if (aDeplacer > EPS) {
+      // Le bac de départ n'avait pas assez : il passe en négatif, le bac d'arrivée reçoit quand même la quantité demandée.
+      ajust[src] -= aDeplacer;
+      const modele = sources[sources.length - 1] || {};
+      nouveaux.push({
+        id: `transfert-${t.id}`, date_depot: String(t.date_transfert || '').slice(0, 10), type_stock: modele.type_stock || 'silure', poids_categorie: modele.poids_categorie || null,
+        bac: dst, qte: aDeplacer, prix: modele.prix || 0, reste: aDeplacer, perdu: 0, retire: 0, vendu: 0, created_at: null, virtuel: true, transfere_out: 0,
+      });
+    }
     lots.push(...nouveaux);
   }
 
-  // 1) pertes et retraits
+  // 1) pertes et retraits : pris dans le bac visé ; ce qui dépasse le stock du bac le rend négatif
   for (const m of mouvements) {
     const champ = m.type === 'perte' ? 'perdu' : 'retire';
     const kg = N(m.quantite_kg);
     const bac = m.bac_numero == null ? null : Number(m.bac_numero);
-    const pris = bac == null ? 0 : consommer(lots.filter((l) => l.bac === bac), kg, champ);
-    consommer(lots, kg - pris, champ);
+    const pris = consommer(bac == null ? lots : lots.filter((l) => l.bac === bac), kg, champ);
+    const manque = kg - pris;
+    if (manque > EPS) {
+      ajust[bac == null ? 0 : bac] -= manque;
+      (champ === 'perdu' ? deficitPerdu : deficitRetire)[bac == null ? 0 : bac] += manque;
+    }
   }
 
   // 2) ventes, dans l'ordre chronologique
@@ -107,10 +128,10 @@ function calculer(depots, mouvements, ventes, transferts = []) {
   const totaux = {
     total_kg_achete: somme(lots.filter((l) => !l.virtuel), (l) => l.qte),
     valeur_totale_achat: somme(lots.filter((l) => !l.virtuel), (l) => l.qte * l.prix),
-    total_kg_perdu: somme(lots, (l) => l.perdu),
-    total_kg_retire: somme(lots, (l) => l.retire),
+    total_kg_perdu: somme(lots, (l) => l.perdu) + deficitPerdu.reduce((a, x) => a + x, 0),
+    total_kg_retire: somme(lots, (l) => l.retire) + deficitRetire.reduce((a, x) => a + x, 0),
     total_kg_vendu: somme(lots, (l) => l.vendu),
-    reste_kg: somme(lots, (l) => l.reste),
+    reste_kg: somme(lots, (l) => l.reste) + ajust.reduce((a, x) => a + x, 0),
     ventes_non_deduites_kg: Math.max(0, venteEligible - venduTotal),
   };
 
@@ -120,12 +141,12 @@ function calculer(depots, mouvements, ventes, transferts = []) {
     bacs_resume.push({
       bac_numero: n, kg_entre: somme(L.filter((l) => !l.virtuel), (l) => l.qte),
       kg_transfere_in: somme(L.filter((l) => l.virtuel), (l) => l.qte), kg_transfere_out: somme(L, (l) => l.transfere_out),
-      kg_perdu_bac: somme(L, (l) => l.perdu), kg_retire_bac: somme(L, (l) => l.retire),
-      kg_vendu_bac: somme(L, (l) => l.vendu), kg_disponible_bac: somme(L, (l) => l.reste), valeur_restante: somme(L, (l) => l.reste * l.prix),
+      kg_perdu_bac: somme(L, (l) => l.perdu) + deficitPerdu[n], kg_retire_bac: somme(L, (l) => l.retire) + deficitRetire[n],
+      kg_vendu_bac: somme(L, (l) => l.vendu), kg_disponible_bac: somme(L, (l) => l.reste) + ajust[n], valeur_restante: somme(L, (l) => l.reste * l.prix) + ajust[n] * 2500,
     });
   }
   const sansBac = lots.filter((l) => l.bac == null && !l.virtuel);
-  const sans_bac = { kg_entre: somme(sansBac, (l) => l.qte), kg_vendu: somme(sansBac, (l) => l.vendu), kg_disponible: somme(sansBac, (l) => l.reste) };
+  const sans_bac = { kg_entre: somme(sansBac, (l) => l.qte), kg_vendu: somme(sansBac, (l) => l.vendu), kg_disponible: somme(sansBac, (l) => l.reste) + ajust[0] };
 
   // Lignes « bac / type / catégorie » (même forme que la vue admin)
   const groupes = new Map();
@@ -223,13 +244,7 @@ exports.movement = async (req, res) => {
   if (!['retrait', 'perte'].includes(type) || !Number(quantite_kg) || Number(quantite_kg) <= 0) return res.status(400).json({ message: 'Mouvement ou quantité invalide' });
   if (date_mouvement && !/^\d{4}-\d{2}-\d{2}$/.test(String(date_mouvement))) return res.status(400).json({ message: 'Date invalide' });
   try {
-    const c = await charger(uid(req));
     const kg = Number(quantite_kg);
-    if (kg > c.totaux.reste_kg + 0.0005) return res.status(400).json({ message: 'Quantité supérieure au stock disponible' });
-    if (bac_numero) {
-      const bac = c.bacs_resume[Number(bac_numero) - 1];
-      if (!bac || kg > bac.kg_disponible_bac + 0.0005) return res.status(400).json({ message: 'Quantité supérieure au stock disponible dans ce bac' });
-    }
     const r = await db.query(
       'INSERT INTO mouvements_stock_employe(employe_id,type,quantite_kg,bac_numero,type_stock,poids_categorie,date_mouvement,commentaire) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *',
       [uid(req), type, quantite_kg, bac_numero || null, type_stock || null, poids_categorie || null, date_mouvement || aujourdhui(), commentaire || null]);
@@ -332,9 +347,6 @@ exports.addTransfert = async (req, res) => {
   if (!Number.isFinite(kg) || kg <= 0) return res.status(400).json({ message: 'La quantité doit être supérieure à 0 kg.' });
   if (commentaire.length > 500) return res.status(400).json({ message: 'Le commentaire ne doit pas dépasser 500 caractères.' });
   try {
-    const c = await charger(uid(req));
-    const dispo = c.bacs_resume[src - 1].kg_disponible_bac;
-    if (kg > dispo + 0.0005) return res.status(400).json({ message: `Stock insuffisant dans le bac ${src}. Disponible : ${dispo.toFixed(2)} kg.` });
     const r = await db.query(
       'INSERT INTO transferts_stock_employe(employe_id,date_transfert,bac_source,bac_destination,quantite_kg,commentaire) VALUES($1,$2,$3,$4,$5,$6) RETURNING *',
       [uid(req), date, src, dst, kg, commentaire || null]);
@@ -347,10 +359,6 @@ exports.deleteTransfert = async (req, res) => {
     await assurerTable();
     const t = await db.query('SELECT * FROM transferts_stock_employe WHERE id=$1 AND employe_id=$2', [req.params.id, uid(req)]);
     if (!t.rows.length) return res.status(404).json({ message: 'Transfert introuvable.' });
-    const c = await charger(uid(req));
-    const dst = Number(t.rows[0].bac_destination); const kg = N(t.rows[0].quantite_kg);
-    const restant = c.bacs_resume[dst - 1].kg_disponible_bac;
-    if (kg > restant + 0.0005) return res.status(400).json({ message: `Impossible d'annuler : le bac ${dst} n'a plus assez de stock (${Math.max(0, restant).toFixed(2)} kg restants) car une partie a déjà été vendue, perdue ou retirée.` });
     await db.query('DELETE FROM transferts_stock_employe WHERE id=$1 AND employe_id=$2', [req.params.id, uid(req)]);
     res.json({ message: 'Transfert annulé : les quantités sont revenues dans leurs bacs d’origine.' });
   } catch (e) { erreur(res, 'deleteTransfert', e, 'Annulation impossible'); }

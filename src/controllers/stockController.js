@@ -94,7 +94,7 @@ const BAC_CTE = `
   ),
   bac_final AS (
     SELECT alloc.*, (residuel - kg_vendu_ancien) AS kg_disponible_brut,
-           GREATEST(0, residuel - kg_vendu_ancien) AS kg_disponible_bac
+           (residuel - kg_vendu_ancien) AS kg_disponible_bac
     FROM alloc
   )`;
 
@@ -334,16 +334,10 @@ const retirerStock = async (req, res) => {
         - COALESCE((SELECT SUM(r.quantite_kg) FROM retraits_stock r),0)
         AS disponible_global
     `, [bac]);
-    const bacRestant = Math.max(0, Number(dispo.rows[0].disponible_bac || 0));
-    const globalRestant = Math.max(0, Number(dispo.rows[0].disponible_global || 0));
+    // Aucun blocage : un retrait supérieur au stock fait simplement passer le bac en négatif.
+    const bacRestant = Number(dispo.rows[0].disponible_bac || 0);
+    const globalRestant = Number(dispo.rows[0].disponible_global || 0);
     const disponible = Math.min(bacRestant, globalRestant);
-    if (kg > disponible + 0.0001) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({
-        message: `Quantité trop élevée. Stock disponible estimé : ${disponible.toFixed(2)} kg (bac ${bac} : ${bacRestant.toFixed(2)} kg).`,
-        disponible_kg: disponible
-      });
-    }
     const r = await client.query(`
       INSERT INTO retraits_stock (bac_numero, quantite_kg, commentaire, retire_par, date_retrait)
       VALUES ($1,$2,$3,$4,$5) RETURNING *
@@ -448,12 +442,7 @@ const creerTransfert = async (req, res) => {
   try {
     await client.query('BEGIN');
     await client.query('SELECT pg_advisory_xact_lock($1)', [741025]); // même verrou que les retraits
-    const dispo = await client.query(`${BAC_CTE} SELECT kg_disponible_bac FROM bac_final WHERE bac_numero = $1`, [src]);
-    const disponible = Math.max(0, Number(dispo.rows[0]?.kg_disponible_bac || 0));
-    if (kg > disponible + 0.0001) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ message: `Stock insuffisant dans le bac ${src}. Disponible : ${disponible.toFixed(2)} kg.`, disponible_kg: disponible });
-    }
+    // Aucun blocage : si le bac de départ n'a pas assez de stock, il passe en négatif.
     const r = await client.query(
       `INSERT INTO transferts_stock (date_transfert, bac_source, bac_destination, quantite_kg, commentaire, effectue_par)
        VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
@@ -478,13 +467,6 @@ const supprimerTransfert = async (req, res) => {
     await client.query('SELECT pg_advisory_xact_lock($1)', [741025]);
     const t = await client.query('SELECT * FROM transferts_stock WHERE id = $1', [req.params.id]);
     if (!t.rows.length) { await client.query('ROLLBACK'); return res.status(404).json({ message: 'Transfert introuvable.' }); }
-    const { bac_destination: dst, quantite_kg } = t.rows[0];
-    const dispo = await client.query(`${BAC_CTE} SELECT kg_disponible_brut FROM bac_final WHERE bac_numero = $1`, [dst]);
-    const restantDest = Number(dispo.rows[0]?.kg_disponible_brut || 0);
-    if (Number(quantite_kg) > restantDest + 0.0001) {
-      await client.query('ROLLBACK');
-      return res.status(400).json({ message: `Impossible d'annuler : le bac ${dst} n'a plus assez de stock (${Math.max(0, restantDest).toFixed(2)} kg restants) car une partie a déjà été vendue, perdue ou retirée.` });
-    }
     await client.query('DELETE FROM transferts_stock WHERE id = $1', [req.params.id]);
     await client.query('COMMIT');
     res.json({ message: 'Transfert annulé : les quantités sont revenues dans leurs bacs d’origine.' });

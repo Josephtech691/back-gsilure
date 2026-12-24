@@ -11,7 +11,7 @@ async function collecterDonnees(dateDebut, dateFin) {
   const [stockAvant, stockAjoute, ventes, mouvements, encaissements, pertes, caisseAvant, depotsSuspects, pertesDetail, demandesRefusees, modificationsJournee, retraitsDetail] = await Promise.all([
     // Kg restant en stock à la fin de la veille du jour de début choisi
     db.query(`
-      SELECT GREATEST(0,
+      SELECT (
         COALESCE((SELECT SUM(quantite_kg) FROM stocks WHERE date_depot < $1::date), 0)
         - COALESCE((SELECT SUM(cv.kg_achetes) FROM ventes_journees vj JOIN clients_vente cv ON cv.journee_id = vj.id WHERE vj.date_vente < $1::date), 0)
         - COALESCE((SELECT SUM(kg_perdus) FROM pertes_stock WHERE date_perte < $1::date), 0)
