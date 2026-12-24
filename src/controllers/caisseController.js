@@ -56,10 +56,13 @@ const resumeCaisse = async (req, res) => {
 };
 
 const historiqueCaisse = async (req, res) => {
-  const { date_debut, date_fin, type, employe_id, limit, sans_ventes } = req.query;
+  const { date_debut, date_fin, type, employe_id, limit, sans_ventes, approuve_admin } = req.query;
   const params = [];
   let where = ' WHERE 1=1';
   if (sans_ventes === '1' || sans_ventes === 'true') where += " AND h.categorie <> 'vente'"; // retraits, ajouts et versements uniquement
+  // Uniquement ce que l'administrateur a lui-même approuvé (exclut les transferts d'argent faits entre employés,
+  // approuvés par l'employé destinataire). Les anciennes lignes sans approbateur sont considérées comme celles de l'admin.
+  if (approuve_admin === '1' || approuve_admin === 'true') where += " AND h.categorie <> 'vente' AND (h.approuve_role = 'admin' OR h.approuve_role IS NULL)";
   if (date_debut) { params.push(date_debut); where += ` AND h.date_operation >= $${params.length}::date`; }
   if (date_fin) { params.push(date_fin); where += ` AND h.date_operation < ($${params.length}::date + INTERVAL '1 day')`; }
   if (type && ['entree','sortie'].includes(type)) { params.push(type); where += ` AND h.sens = $${params.length}`; }
@@ -77,7 +80,7 @@ const historiqueCaisse = async (req, res) => {
                cv.montant_recu::numeric AS montant,
                ('Vente client ' || cv.numero_client)::text AS commentaire,
                owner.id AS employe_id, owner.nom || ' ' || owner.prenom AS employe_nom,
-               cv.id::text AS reference, NULL::uuid AS operation_id
+               cv.id::text AS reference, NULL::uuid AS operation_id, NULL::text AS approuve_role
         FROM clients_vente cv
         JOIN ventes_journees vj ON vj.id=cv.journee_id
         JOIN users vendeur ON vendeur.id=vj.employe_id
@@ -88,14 +91,14 @@ const historiqueCaisse = async (req, res) => {
                CASE WHEN mc.type='ajout' THEN 'Ajout caisse' ELSE 'Retrait caisse' END,
                CASE WHEN mc.type='ajout' THEN 'entree' ELSE 'sortie' END,
                mc.montant::numeric, mc.commentaire,
-               u.id, u.nom || ' ' || u.prenom, mc.id::text, NULL::uuid
-        FROM mouvements_caisse mc JOIN users u ON u.id=mc.employe_id
+               u.id, u.nom || ' ' || u.prenom, mc.id::text, NULL::uuid, ap.role::text
+        FROM mouvements_caisse mc JOIN users u ON u.id=mc.employe_id LEFT JOIN users ap ON ap.id=mc.approuve_par
         WHERE mc.statut='approuvee'
         UNION ALL
         SELECT e.date_encaissement::date AS date_operation, e.created_at AS horodatage, 'Versement à la direction',
                'sortie', e.montant::numeric, COALESCE(e.commentaire,'Versement'),
-               u.id, u.nom || ' ' || u.prenom, e.id::text, NULL::uuid
-        FROM encaissements e JOIN users u ON u.id=e.employe_id
+               u.id, u.nom || ' ' || u.prenom, e.id::text, NULL::uuid, ap.role::text
+        FROM encaissements e JOIN users u ON u.id=e.employe_id LEFT JOIN users ap ON ap.id=e.approuve_par
         WHERE e.statut='approuvee'
       ) h ${where}
       ORDER BY h.date_operation DESC, h.horodatage DESC NULLS LAST
