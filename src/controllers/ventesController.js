@@ -916,6 +916,63 @@ const resolvePeriodeForQuery = async (periode_id) => {
   return r.rows[0] || null;
 };
 
+/**
+ * GET /api/ventes/synthese-caisse?debut=YYYY-MM-DD&fin=YYYY-MM-DD[&type_stock=...]
+ * Alimente les blocs « Chiffre d'affaires » et « Argent retiré » du tableau de bord (admin).
+ *
+ * Classement des mouvements de caisse approuvés selon QUI les a approuvés :
+ *   - approuvé par le patron (admin)  → opération « avec le patron »
+ *   - approuvé par un employé        → transfert « entre employés »
+ */
+const syntheseCaisse = async (req, res) => {
+  const { debut, fin, type_stock } = req.query;
+  const dateOk = (d) => /^\d{4}-\d{2}-\d{2}$/.test(String(d || '')) && !Number.isNaN(Date.parse(`${d}T00:00:00Z`));
+  if (!dateOk(debut) || !dateOk(fin) || debut > fin)
+    return res.status(400).json({ message: 'Période invalide : choisis une date de début et une date de fin valides.' });
+  try {
+    const [ventes, venteStock, mouv, enc] = await Promise.all([
+      db.query(`SELECT COALESCE(SUM(cv.montant_recu),0) AS total, COALESCE(SUM(cv.kg_achetes)*${PRIX_KG},0) AS theorique
+                FROM ventes_journees vj JOIN clients_vente cv ON cv.journee_id = vj.id
+                WHERE vj.date_vente BETWEEN $1::date AND $2::date`, [debut, fin]),
+      type_stock
+        ? db.query(`SELECT COALESCE(SUM(cv.montant_recu),0) AS total FROM ventes_journees vj JOIN clients_vente cv ON cv.journee_id = vj.id
+                    WHERE cv.type_stock = $1 AND vj.date_vente BETWEEN $2::date AND $3::date`, [type_stock, debut, fin])
+        : Promise.resolve({ rows: [{ total: 0 }] }),
+      db.query(`SELECT mc.type, (COALESCE(ap.role, 'admin') <> 'employee') AS par_patron, COALESCE(SUM(mc.montant),0) AS total
+                FROM mouvements_caisse mc LEFT JOIN users ap ON ap.id = mc.approuve_par
+                WHERE mc.statut = 'approuvee' AND mc.date_mouvement BETWEEN $1::date AND $2::date
+                GROUP BY mc.type, 2`, [debut, fin]),
+      db.query(`SELECT COALESCE(SUM(montant),0) AS total FROM encaissements
+                WHERE statut = 'approuvee' AND date_encaissement BETWEEN $1::date AND $2::date`, [debut, fin]),
+    ]);
+    const m = (type, patron) => parseFloat(mouv.rows.find(r => r.type === type && r.par_patron === patron)?.total || 0);
+    const revenu = parseFloat(ventes.rows[0].total);
+    const ajoutsEmployes = m('ajout', false);
+    const ajoutsPatron = m('ajout', true);
+    const retraitsPatron = m('retrait', true);
+    const versements = parseFloat(enc.rows[0].total);
+    const retireParPatron = retraitsPatron + versements;
+    const retireEntreEmployes = m('retrait', false);
+    res.json({
+      debut, fin,
+      revenu_ventes: revenu,
+      theorique_ventes: parseFloat(ventes.rows[0].theorique),
+      revenu_stock: parseFloat(venteStock.rows[0].total),
+      ajouts_entre_employes: ajoutsEmployes,
+      ajouts_employes_patron: ajoutsPatron,
+      ca_total: revenu + ajoutsEmployes + ajoutsPatron,
+      retraits_patron: retraitsPatron,
+      versements_patron: versements,
+      retire_par_patron: retireParPatron,
+      retire_entre_employes: retireEntreEmployes,
+      retire_total: retireParPatron + retireEntreEmployes,
+    });
+  } catch (err) {
+    console.error('syntheseCaisse:', err);
+    res.status(500).json({ message: 'Impossible de charger la synthèse de caisse.' });
+  }
+};
+
 const revenusVentes = async (req, res) => {
   const { mois, annee, type_stock, periode_id } = req.query;
   try {
@@ -1364,6 +1421,6 @@ module.exports = {
   getOuCreerJournee, ajouterClient, modifierClient, supprimerClient,
   demanderAnnulationReste, creerMouvementCaisse, creerEncaissement,
   graphiqueEmploye, dashboard, listerDemandes, listerMesDemandes, traiterDemande, demanderModification,
-  revenusVentes, ventesJournalier, statsRestes, graphiquesAdmin,
+  revenusVentes, syntheseCaisse, ventesJournalier, statsRestes, graphiquesAdmin,
   listerEmployesParametres, listerJourneesEmploye, modifierDemandeAdmin, verifierCodeHistorique, modifierJourneeHistorique,
 };

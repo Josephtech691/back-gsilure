@@ -29,7 +29,9 @@ async function collecterDonnees(dateDebut, dateFin) {
       ORDER BY vj.date_vente, u.nom, cv.numero_client`, [dateDebut, dateFin]),
     db.query(`
       SELECT date_mouvement::text AS date, type, montant, commentaire,
-             (SELECT nom || ' ' || prenom FROM users WHERE id = employe_id) AS employe
+             (SELECT nom || ' ' || prenom FROM users WHERE id = employe_id) AS employe,
+             (SELECT role FROM users WHERE id = approuve_par) AS approbateur_role,
+             (SELECT nom || ' ' || prenom FROM users WHERE id = approuve_par) AS approbateur
       FROM mouvements_caisse
       WHERE statut = 'approuvee' AND date_mouvement BETWEEN $1::date AND $2::date
       ORDER BY date_mouvement`, [dateDebut, dateFin]),
@@ -98,6 +100,25 @@ async function collecterDonnees(dateDebut, dateFin) {
   const totalAjouts = mouvements.rows.filter(m => m.type === 'ajout').reduce((s, m) => s + parseFloat(m.montant), 0);
   const totalRetraits = mouvements.rows.filter(m => m.type === 'retrait').reduce((s, m) => s + parseFloat(m.montant), 0);
   const totalVerse = encaissements.rows.reduce((s, e) => s + parseFloat(e.montant), 0);
+
+  // Listes séparées selon QUI a approuvé l'opération : le patron, ou un employé (transfert entre employés)
+  const parEmploye = (m) => m.approbateur_role === 'employee';
+  const somme = (liste) => liste.reduce((t, m) => t + parseFloat(m.montant), 0);
+  const listeRetraitsPatron = mouvements.rows.filter(m => m.type === 'retrait' && !parEmploye(m));
+  const listeRetraitsEmployes = mouvements.rows.filter(m => m.type === 'retrait' && parEmploye(m));
+  const listeAjoutsEmployes = mouvements.rows.filter(m => m.type === 'ajout' && parEmploye(m));
+  const listeAjoutsPatron = mouvements.rows.filter(m => m.type === 'ajout' && !parEmploye(m));
+  const listes = {
+    retraitsPatron: listeRetraitsPatron, retraitsEmployes: listeRetraitsEmployes,
+    ajoutsEmployes: listeAjoutsEmployes, ajoutsPatron: listeAjoutsPatron,
+  };
+  const totauxListes = {
+    retraitsPatronRetraits: somme(listeRetraitsPatron),
+    retiredParPatron: somme(listeRetraitsPatron) + totalVerse, // retraits approuvés par le patron + versements au patron
+    retraitsEmployes: somme(listeRetraitsEmployes),
+    ajoutsEmployes: somme(listeAjoutsEmployes),
+    ajoutsPatron: somme(listeAjoutsPatron),
+  };
   const caisseDepart = parseFloat(caisseAvant.rows[0]?.montant || 0);
   const caisseTotale = caisseDepart + totalEncaisse + totalAjouts;
 
@@ -115,6 +136,7 @@ async function collecterDonnees(dateDebut, dateFin) {
     mouvements: mouvements.rows,
     encaissements: encaissements.rows,
     totalAjouts, totalRetraits, totalVerse,
+    listes, totauxListes,
     totalSorties: totalRetraits + totalVerse,
     pertes: { kg: parseFloat(pertes.rows[0].kg), valeur: parseFloat(pertes.rows[0].kg) * PRIX_KG },
     caisseDepart,
@@ -172,6 +194,16 @@ function construireHTML(d, dateDebut, dateFin) {
       <td class="com">${esc(m.commentaire) || '—'}</td>
     </tr>`;
 
+  const blocListe = (titre, lignes, classe, libelleTotal, total) => `
+    <h3 style="font-weight:bold;margin:12px 0 5px;">${titre}</h3>
+    ${lignes.length ? `<table>
+      <thead><tr><th>Date</th><th>Employé</th><th>Approuvé par</th><th class="num">Montant</th><th>Commentaire</th></tr></thead>
+      <tbody>${lignes.map(m => `<tr>
+        <td>${esc(m.date)}</td><td>${esc(m.employe) || '—'}</td><td>${esc(m.approbateur) || '—'}</td>
+        <td class="num ${classe}">${F(m.montant)}</td><td class="com">${esc(m.commentaire) || '—'}</td></tr>`).join('')}</tbody>
+    </table>` : '<div class="empty">Aucune opération sur cette période.</div>'}
+    <div class="badge-fin">${libelleTotal} : ${F(total)}</div>`;
+
   const recap = [
     ['1', 'Kg restant avant la période', KG(d.stock.kgAvant)],
     ['2', 'Kg ajoutés pendant la période', KG(d.stock.kgAjoute)],
@@ -192,6 +224,10 @@ function construireHTML(d, dateDebut, dateFin) {
     ['17', 'Kg total retiré du stock', KG(d.retraits.kg)],
     ['18', 'Valeur totale retirée', F(d.retraits.valeur)],
     ['19', 'Kg restant en fin de période', KG(d.kgRestantFin)],
+    ['20', 'Total argent retiré par le patron (retraits approuvés + versements)', F(d.totauxListes.retiredParPatron)],
+    ['21', 'Total argent retiré entre employés', F(d.totauxListes.retraitsEmployes)],
+    ['22', "Total transferts d'ajout entre employés", F(d.totauxListes.ajoutsEmployes)],
+    ['23', "Total transferts d'ajout entre employés et patron", F(d.totauxListes.ajoutsPatron)],
   ];
 
   return `<!DOCTYPE html>
@@ -270,6 +306,17 @@ function construireHTML(d, dateDebut, dateFin) {
           <tbody>${mouvementsTries.map(ligneMouvement).join('')}</tbody>
         </table>` : '<div class="empty">Aucun mouvement de caisse sur cette période.</div>'}
         <div class="badge-fin">🔻 Total des sorties de caisse (retraits + versements) : ${F(d.totalSorties)}</div>
+      </div>
+
+      <div class="section">
+        <div class="section-title">📑 Détail séparé des mouvements d'argent</div>
+        ${blocListe('🔻 Argent retiré par le patron (retraits approuvés + versements au patron)', [
+          ...d.listes.retraitsPatron.map(m => ({ date: m.date, employe: m.employe, montant: m.montant, commentaire: m.commentaire, approbateur: m.approbateur })),
+          ...d.encaissements.map(e => ({ date: e.date, employe: e.employe, montant: e.montant, commentaire: e.commentaire ? `Versement — ${e.commentaire}` : 'Versement au patron', approbateur: '—' })),
+        ].sort((a, b) => a.date.localeCompare(b.date)), 'red', 'Total argent retiré par le patron', d.totauxListes.retiredParPatron)}
+        ${blocListe('🔻 Argent retiré entre employés', d.listes.retraitsEmployes, 'red', 'Total argent retiré entre employés', d.totauxListes.retraitsEmployes)}
+        ${blocListe("➕ Transferts d'ajout entre employés", d.listes.ajoutsEmployes, 'green', "Total transferts d'ajout entre employés", d.totauxListes.ajoutsEmployes)}
+        ${blocListe("➕ Transferts d'ajout entre employés et patron", d.listes.ajoutsPatron, 'green', "Total transferts d'ajout entre employés et patron", d.totauxListes.ajoutsPatron)}
       </div>
 
       <div class="section">
