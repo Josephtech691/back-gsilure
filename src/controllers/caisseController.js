@@ -1,4 +1,5 @@
 const db = require('../config/db');
+const { caisseHorsComptesPrincipaux } = require('../utils/caisseGlobale');
 
 const cashBalancesSql = `
   WITH employes AS (
@@ -41,6 +42,7 @@ const cashBalancesSql = `
 const resumeCaisse = async (req, res) => {
   try {
     const r = await db.query(cashBalancesSql);
+    const autres = await caisseHorsComptesPrincipaux();
     const totals = r.rows.reduce((a, e) => ({
       ventes: a.ventes + Number(e.ventes),
       ajouts: a.ajouts + Number(e.ajouts),
@@ -48,7 +50,9 @@ const resumeCaisse = async (req, res) => {
       versements: a.versements + Number(e.versements),
       solde: a.solde + Number(e.solde),
     }), { ventes: 0, ajouts: 0, retraits: 0, versements: 0, solde: 0 });
-    res.json({ employes: r.rows, totaux: totals });
+    // La caisse totale couvre tout l'argent de la plateforme (même total que le rapport et le tableau de bord).
+    totals.solde += autres.solde;
+    res.json({ employes: r.rows, autres_comptes: autres, totaux: totals });
   } catch (err) {
     console.error('resumeCaisse:', err);
     res.status(500).json({ message: 'Impossible de charger la caisse.' });

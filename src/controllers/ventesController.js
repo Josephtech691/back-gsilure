@@ -2,6 +2,7 @@ const db = require('../config/db');
 const { validate: isUuid } = require('uuid');
 const { getConfig: getPeriodeConfig } = require('./periodeController');
 const { BAC_CTE, assurerTableTransferts } = require('./stockController');
+const { caisseHorsComptesPrincipaux } = require('../utils/caisseGlobale');
 const PRIX_KG = 2500;
 
 const today = () => new Date().toISOString().split('T')[0];
@@ -743,6 +744,7 @@ const dashboard = async (req, res) => {
       stats_par_employe: statsJour.rows,
       totaux_jour: totauxJour,
       casse_employes: casse.rows,
+      casse_autres: await caisseHorsComptesPrincipaux(),
       encaissements: {
         mois: parseFloat(encaissMois.rows[0].total),
         total: parseFloat(encaissTotal.rows[0].total),
