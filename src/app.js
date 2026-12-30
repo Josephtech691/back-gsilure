@@ -1,7 +1,6 @@
 require('dotenv').config();
 
 const express = require('express');
-const cors = require('cors');
 
 const app = express();
 
@@ -18,31 +17,47 @@ const allowedOrigins = [
   process.env.FRONTEND_URL,
   'https://gsilure.vercel.app',
   'http://localhost:5173',
-].filter(Boolean);
+].filter(Boolean).map((value) => {
+  try { return new URL(value).origin; }
+  catch { return String(value).trim().replace(/\/$/, ''); }
+});
 
 function isAllowedOrigin(origin) {
   if (!origin) return true;
-  if (allowedOrigins.includes(origin)) return true;
+  let normalizedOrigin = origin;
+  try { normalizedOrigin = new URL(origin).origin; } catch { return false; }
+  if (allowedOrigins.includes(normalizedOrigin)) return true;
 
   // Optional: allow Vercel preview deployments for the configured project.
   if (process.env.ALLOW_VERCEL_PREVIEWS === 'true') {
-    return /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(origin);
+    return /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalizedOrigin);
   }
   return false;
 }
 
-const corsOptions = {
-  origin(origin, callback) {
-    if (isAllowedOrigin(origin)) return callback(null, true);
-    return callback(new Error('Origine non autorisée par CORS.'));
-  },
-  credentials: true,
-  methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-  allowedHeaders: ['Content-Type', 'Authorization'],
-};
+// Handle browser preflight requests before monitoring, parsers and API routes.
+// This prevents OPTIONS requests from reaching business logic or error logging.
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && !isAllowedOrigin(origin)) {
+    return res.status(403).json({ message: 'Origine non autorisée par CORS.' });
+  }
 
-app.use(cors(corsOptions));
-app.options('*', cors(corsOptions));
+  res.setHeader('Vary', 'Origin');
+  if (origin) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
+
+  if (req.method === 'OPTIONS') {
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    const requestedHeaders = req.headers['access-control-request-headers'];
+    res.setHeader('Access-Control-Allow-Headers', requestedHeaders || 'Content-Type,Authorization');
+    res.setHeader('Access-Control-Max-Age', '86400');
+    return res.status(204).end();
+  }
+  next();
+});
 
 // Journal automatique des erreurs (doit précéder les parseurs pour capter aussi leurs erreurs)
 app.use(require('./middleware/requestMonitor').requestMonitor);
