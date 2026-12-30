@@ -1,68 +1,93 @@
 require('dotenv').config();
 
 const express = require('express');
-
 const app = express();
 
-// Aucune mise en cache des réponses de l'API : toujours des données fraîches, jamais de 304 périmé.
-app.set('etag', false);
-app.use((req, res, next) => {
-  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
-  res.setHeader('Pragma', 'no-cache');
-  res.setHeader('Expires', '0');
-  next();
-});
-
-const allowedOrigins = [
+/*
+ * CORS / preflight Vercel:
+ * - This middleware must run before requestMonitor and every API route.
+ * - OPTIONS is answered here, so it never reaches controllers or the DB.
+ * - Explicit FRONTEND_URL is supported, as are Vercel deployments.
+ */
+const configuredOrigins = [
   process.env.FRONTEND_URL,
+  process.env.FRONTEND_URL_2,
   'https://gsilure.vercel.app',
   'http://localhost:5173',
 ].filter(Boolean).map((value) => {
-  try { return new URL(value).origin; }
-  catch { return String(value).trim().replace(/\/$/, ''); }
+  try {
+    return new URL(value).origin;
+  } catch {
+    return String(value).trim().replace(/\/+$/, '');
+  }
 });
 
-function isAllowedOrigin(origin) {
-  if (!origin) return true;
-  let normalizedOrigin = origin;
-  try { normalizedOrigin = new URL(origin).origin; } catch { return false; }
-  if (allowedOrigins.includes(normalizedOrigin)) return true;
-
-  // Optional: allow Vercel preview deployments for the configured project.
-  if (process.env.ALLOW_VERCEL_PREVIEWS === 'true') {
-    return /^https:\/\/[a-z0-9-]+\.vercel\.app$/i.test(normalizedOrigin);
+function originAllowed(origin) {
+  if (!origin) return true; // server-to-server, cron, and same-origin requests
+  let normalized;
+  try {
+    const parsed = new URL(origin);
+    if (!['http:', 'https:'].includes(parsed.protocol)) return false;
+    normalized = parsed.origin;
+  } catch {
+    return false;
   }
-  return false;
+
+  if (configuredOrigins.includes(normalized)) return true;
+
+  // Vercel preview + production domains. API authentication remains mandatory
+  // for protected endpoints; CORS is not used as an authorization mechanism.
+  try {
+    const host = new URL(normalized).hostname.toLowerCase();
+    return host === 'vercel.app' || host.endsWith('.vercel.app');
+  } catch {
+    return false;
+  }
 }
 
-// Handle browser preflight requests before monitoring, parsers and API routes.
-// This prevents OPTIONS requests from reaching business logic or error logging.
 app.use((req, res, next) => {
   const origin = req.headers.origin;
-  if (origin && !isAllowedOrigin(origin)) {
-    return res.status(403).json({ message: 'Origine non autorisée par CORS.' });
-  }
 
   res.setHeader('Vary', 'Origin');
-  if (origin) {
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
+  res.setHeader('Pragma', 'no-cache');
+  res.setHeader('Expires', '0');
+
+  if (origin && originAllowed(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Access-Control-Allow-Credentials', 'true');
   }
 
+  // Always terminate browser preflight before monitoring, parsers, DB or routes.
   if (req.method === 'OPTIONS') {
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    if (origin && !originAllowed(origin)) {
+      return res.status(403).json({ message: 'Origine non autorisée par CORS.' });
+    }
+
+    res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD');
     const requestedHeaders = req.headers['access-control-request-headers'];
-    res.setHeader('Access-Control-Allow-Headers', requestedHeaders || 'Content-Type,Authorization');
+    res.setHeader(
+      'Access-Control-Allow-Headers',
+      requestedHeaders || 'Content-Type, Authorization, X-Requested-With'
+    );
     res.setHeader('Access-Control-Max-Age', '86400');
     return res.status(204).end();
   }
+
+  // Reject only invalid origins; allow non-browser requests without Origin.
+  if (origin && !originAllowed(origin)) {
+    return res.status(403).json({ message: 'Origine non autorisée par CORS.' });
+  }
+
   next();
 });
 
-// Journal automatique des erreurs (doit précéder les parseurs pour capter aussi leurs erreurs)
+app.set('etag', false);
+
+// Journal automatique des erreurs : après CORS afin que les OPTIONS ne soient
+// jamais journalisées comme erreurs applicatives.
 app.use(require('./middleware/requestMonitor').requestMonitor);
 
-// Vercel/serverless: keep payload limits explicit.
 app.use(express.json({ limit: '2mb' }));
 app.use(express.urlencoded({ extended: true, limit: '2mb' }));
 
@@ -82,13 +107,15 @@ app.use('/api/clients', require('./routes/clients'));
 app.use('/api/rapports', require('./routes/rapports'));
 app.use('/api/errors', require('./routes/errors'));
 app.use('/api/dev', require('./routes/dev'));
+
 app.get('/', (req, res) => {
   res.json({ status: 'ok', service: 'poissonnerie-backend', health: '/health' });
 });
 
 app.get('/health', (req, res) => {
-  res.json({
+  res.status(200).json({
     status: 'ok',
+    service: 'poissonnerie-backend',
     timestamp: new Date().toISOString(),
     environment: process.env.NODE_ENV || 'development',
   });
@@ -101,16 +128,16 @@ app.use((req, res) => {
 app.use((err, req, res, next) => {
   console.error(err);
 
-  if (err && err.message && err.message.includes('CORS')) {
-    return res.status(403).json({ message: err.message });
-  }
-
   if (err && err.code === 'LIMIT_FILE_SIZE') {
     return res.status(413).json({ message: 'Fichier trop volumineux.' });
   }
 
+  if (res.headersSent) return next(err);
+
   res.status(err.status || 500).json({
-    message: err.message || 'Erreur serveur.',
+    message: process.env.NODE_ENV === 'production'
+      ? 'Erreur serveur.'
+      : (err.message || 'Erreur serveur.'),
   });
 });
 
